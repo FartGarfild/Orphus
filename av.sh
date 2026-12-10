@@ -2488,7 +2488,7 @@ init_ignore_sigs() {
 
     if [ ! -f "$IGNORE_SIGS_FILE" ]; then
         mkdir -p "$(dirname "$IGNORE_SIGS_FILE")" 2>/dev/null
-        cat << 'EOF' > "$IGNORE_SIGS_FILE" 2>/dev/null
+        cat 2>/dev/null << 'EOF' > "$IGNORE_SIGS_FILE"
 # Orphus AV Scanner — ignore_sigs
 #
 # One extended-regex (ERE) pattern per line, matched against
@@ -2700,7 +2700,7 @@ init_vendor_obfuscation_allowlist() {
 
     if [ ! -f "$GENERIC_OBFUSCATION_RULES_FILE" ]; then
         mkdir -p "$(dirname "$GENERIC_OBFUSCATION_RULES_FILE")" 2>/dev/null
-        cat << 'EOF' > "$GENERIC_OBFUSCATION_RULES_FILE" 2>/dev/null
+        cat 2>/dev/null << 'EOF' > "$GENERIC_OBFUSCATION_RULES_FILE"
 # Orphus AV Scanner — generic_obfuscation_rules
 #
 # One ERE pattern per line, matched against a YARA rule NAME. These are
@@ -2725,7 +2725,7 @@ EOF
 
     if [ ! -f "$KNOWN_VENDOR_OBFUSCATION_FILE" ]; then
         mkdir -p "$(dirname "$KNOWN_VENDOR_OBFUSCATION_FILE")" 2>/dev/null
-        cat << 'EOF' > "$KNOWN_VENDOR_OBFUSCATION_FILE" 2>/dev/null
+        cat 2>/dev/null << 'EOF' > "$KNOWN_VENDOR_OBFUSCATION_FILE"
 # Orphus AV Scanner — known_vendor_obfuscation
 #
 # One ERE pattern per line — a distinctive fingerprint of a SPECIFIC,
@@ -3839,6 +3839,10 @@ _yara_prune_sources() {
 # system, no copy) unless SIG_DIR is the explicit RAM copy (--ram-dirs all)
 _sig_place() {
     if [ "$SIG_IN_RAM" != true ] && ln -f "$1" "$2" 2>/dev/null; then return 0; fi
+    # read-only signatures (a mounted one-file .run, a CD): nothing can
+    # replace the file under a running scan, so a symlink is safe - a copy
+    # would put the whole pack into the (often RAM) temp dir
+    if [ "$SIG_IN_RAM" != true ] && [ ! -w "$(dirname -- "$1")" ] && ln -sf "$1" "$2" 2>/dev/null; then return 0; fi
     cp -f "$1" "$2" 2>/dev/null
 }
 # $1 new file -> cache dir $2 as name $3, atomically (rename over the old
@@ -6140,7 +6144,7 @@ print_banner() {
 init_incremental_cache() {
     [ -n "$INCREMENTAL_CACHE_FILE" ] || INCREMENTAL_CACHE_FILE="${SIGNATURES}/.incremental_cache.tsv"
     mkdir -p "$(dirname "$INCREMENTAL_CACHE_FILE")" 2>/dev/null
-    [ -f "$INCREMENTAL_CACHE_FILE" ] || : > "$INCREMENTAL_CACHE_FILE"
+    [ -f "$INCREMENTAL_CACHE_FILE" ] || { : > "$INCREMENTAL_CACHE_FILE"; } 2>/dev/null   # read-only signatures (.run): no cache
 }
 
 # A "clean" verdict is only valid for the signature set and the options it
@@ -7313,6 +7317,9 @@ make_bundle() {
         echo -e "${R}[FAIL] --bundle: $(dirname -- "$out") can be written by other users - choose another place${Z}" >&2; return 1
     fi
     case "$out/" in "$sig"/*) echo -e "${R}[FAIL] --bundle: put the archive outside the signatures dir${Z}" >&2; return 1 ;; esac
+    # the default lists a scan creates on first use: inside the bundle they
+    # must already exist (a read-only .run cannot write them)
+    init_ignore_sigs >/dev/null 2>&1; init_vendor_obfuscation_allowlist >/dev/null 2>&1
     st=$(mktemp -d "${TMPDIR:-/tmp}/av_bundle.XXXXXX") || return 1
     mkdir -p "$st/orphus"
     ln -s "$SCRIPT_DIR/av.sh" "$st/orphus/av.sh"
@@ -7344,7 +7351,8 @@ make_bundle() {
             find -L orphus/signatures/.cache -maxdepth 1 -type f ! -name '*.lock' ! -name .bundle_seen 2>/dev/null
             find -L orphus/signatures/.cache/packs -mindepth 2 -maxdepth 2 -type f \
                 ! -path '*.new.*' ! -path '*.old.*' ! -path '*_yarax/*' 2>/dev/null
-            for p in ignore_sigs ignore_sigs.upstream; do [ -f "orphus/signatures/$p" ] && echo "orphus/signatures/$p"; done
+            # top-level lists (ignore_sigs, obfuscation allowlists, ...)
+            find -L orphus/signatures -mindepth 1 -maxdepth 1 -type f ! -name '.incremental_cache.tsv' ! -name '*.lock' 2>/dev/null
             [ -d orphus/signatures/kernel_refs ] && find -L orphus/signatures/kernel_refs -type f 2>/dev/null
         fi
         exit 0
@@ -7360,18 +7368,35 @@ make_bundle() {
         done
         [ -x "$SCRIPT_DIR/bin/yara" ] || nonport="$nonport (no bin/yara: the target needs its own YARA $("${YARA_CMD:-false}" --version 2>/dev/null))"
         [ -n "$nonport" ] && echo -e "${Y}[WARN] Not portable:${nonport} - linked to this system's libraries, may not start on other/older systems. Rebuild with ./av.sh --setup (fully static) before making a .run${Z}"
-        # one executable file: a small sh stub + the same tar.gz appended
+        # one executable file: a small sh stub + the payload. squashfs when
+        # mksquashfs is here: root runs it mounted read-only straight from
+        # the file (no unpacking - a LiveCD's RAM disk stays free); else a
+        # tar.gz that is unpacked once.
+        local kind=tgz pay="$st/payload.tgz" sha id off stubf="$st/stub"
         if ( cd "$st" && tar -czhf "$st/payload.tgz" -T "$list" ); then
-            local sha id
-            sha=$(sha256sum "$st/payload.tgz" 2>/dev/null | cut -c1-64)
+            if command -v mksquashfs >/dev/null 2>&1 && mkdir "$st/tree" && tar -xzf "$st/payload.tgz" -C "$st/tree"; then
+                # unpacked dirs are "now": make .compiled the newest so the
+                # read-only copy never looks like it needs a recompile
+                touch "$st/tree/orphus/signatures/.cache/.compiled" 2>/dev/null
+                : > "$st/tree/orphus/signatures/.cache/.bundle_seen"
+                if mksquashfs "$st/tree/orphus" "$st/payload.sqfs" -comp xz -noappend -all-root -quiet >/dev/null 2>&1; then
+                    kind=sqfs; pay="$st/payload.sqfs"
+                fi
+                rm -rf "$st/tree"
+            fi
+            sha=$(sha256sum "$pay" 2>/dev/null | cut -c1-64)
             id="${VERSION}-$(printf '%s' "${sha:-$(date +%s)}" | cut -c1-12)"
-            _bundle_stub | bb sed "s|@@ID@@|$id|; s|@@SHA@@|$sha|" > "$out.tmp.$$" \
-              && cat "$st/payload.tgz" >> "$out.tmp.$$" && chmod 755 "$out.tmp.$$" && mv -f "$out.tmp.$$" "$out" && {
+            _bundle_stub | bb sed "s|@@ID@@|$id|; s|@@SHA@@|$sha|; s|@@KIND@@|$kind|" > "$stubf.0"
+            # the payload starts at a 4 KiB boundary (loop mount offset)
+            off=$(( ( $(wc -c < "$stubf.0") + 4096 ) / 4096 * 4096 ))
+            bb sed "s|@@OFFSET@@|$off|" "$stubf.0" > "$stubf"
+            { cat "$stubf"; printf '#%.0s' $(seq 1 $(( off - $(wc -c < "$stubf") - 1 ))); printf '\n'; } > "$out.tmp.$$"
+            if [ "$(wc -c < "$out.tmp.$$")" = "$off" ] && cat "$pay" >> "$out.tmp.$$" && chmod 755 "$out.tmp.$$" && mv -f "$out.tmp.$$" "$out"; then
                 rm -rf "$st"
-                echo -e "${G}[OK] One-file scanner: $out ($(du -h "$out" 2>/dev/null | cut -f1))${Z}"
-                echo -e "    Copy it anywhere and run: ./${out##*/} -d /path   (first run unpacks itself, later runs start at once)"
+                echo -e "${G}[OK] One-file scanner: $out ($(du -h "$out" 2>/dev/null | cut -f1), $([ $kind = sqfs ] && echo 'squashfs: runs mounted, nothing unpacked' || echo 'tar.gz: unpacks once (install squashfs-tools here for the no-unpack kind)'))${Z}"
+                echo -e "    Copy it anywhere and run: ./${out##*/} -d /path"
                 return 0
-            }
+            fi
         fi
         rm -rf "$st" "$out.tmp.$$"
         echo -e "${R}[FAIL] --bundle: building $out failed${Z}" >&2
@@ -7393,49 +7418,81 @@ _bundle_stub() {
     cat <<'ORPHUS_STUB_END'
 #!/bin/sh
 # Orphus AV Scanner - one-file build (made with: av.sh --bundle NAME.run).
-# Run it like av.sh itself:  ./orphus.run -d /home   ./orphus.run -u   ...
-# First run unpacks the scanner (av.sh, bin/, compiled signatures) into
-#   root:   /var/lib/orphus/<id>     others: ~/.cache/orphus/<id>
-# (ORPHUS_HOME=/dir to choose) and reuses it afterwards; -u updates the
-# signatures there. ORPHUS_RUN_INFO=1 prints where it lives and exits.
+# Run it like av.sh itself:  ./orphus.run -d /home    ./orphus.run --help
+# squashfs payload (root): mounted read-only straight from this file - no
+#   unpacking, no space used; unmounted when the scan ends.
+# otherwise / ORPHUS_EXTRACT=1: unpacked once into /var/lib/orphus/<id>
+#   (root) or ~/.cache/orphus/<id> (ORPHUS_HOME=dir) and reused; -u works there.
+# ORPHUS_RUN_INFO=1 prints what is inside and exits.
 ORPHUS_ID="@@ID@@"
 ORPHUS_SHA="@@SHA@@"
+ORPHUS_KIND="@@KIND@@"
+ORPHUS_OFFSET=@@OFFSET@@
 set -u
+self="$0"; case "$self" in */*) ;; *) self=$(command -v -- "$self") ;; esac
 if [ -n "${ORPHUS_HOME:-}" ]; then base="$ORPHUS_HOME"
 elif [ "$(id -u)" = 0 ]; then base=/var/lib/orphus
 else base="${XDG_CACHE_HOME:-$HOME/.cache}/orphus"; fi
-dir="$base/$ORPHUS_ID"
-self="$0"; case "$self" in */*) ;; *) self=$(command -v -- "$self") ;; esac
-if [ ! -f "$dir/.ready" ]; then
-    umask 077
-    mkdir -p "$base" || { echo "[FAIL] cannot create $base" >&2; exit 2; }
-    # the place root unpacks into must not be changeable by other users
-    if [ -L "$base" ] || [ "$(stat -c %u "$base" 2>/dev/null)" != "$(id -u)" ] \
-       || [ -n "$(find "$base" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
-        echo "[FAIL] $base is a symlink, not ours or writable by others - set ORPHUS_HOME to a private dir" >&2; exit 2
-    fi
-    line=$(awk '/^__ORPHUS_PAYLOAD_BELOW__$/ { print NR + 1; exit }' "$self")
-    [ -n "$line" ] || { echo "[FAIL] $self: payload not found (file damaged?)" >&2; exit 2; }
-    tmp=$(mktemp -d "$base/.unpack.XXXXXX") || exit 2
-    if [ -n "$ORPHUS_SHA" ] && command -v sha256sum >/dev/null 2>&1; then
-        got=$(tail -n +"$line" "$self" | sha256sum | cut -c1-64)
-        if [ "$got" != "$ORPHUS_SHA" ]; then
-            rm -rf "$tmp"; echo "[FAIL] $self: checksum mismatch (damaged or modified download)" >&2; exit 2
+fail() { echo "[FAIL] $*" >&2; exit 2; }
+private_base() {
+    mkdir -p "$base" 2>/dev/null || return 1
+    [ ! -L "$base" ] && [ "$(stat -c %u "$base" 2>/dev/null)" = "$(id -u)" ] \
+        && [ -z "$(find "$base" -maxdepth 0 -perm /022 2>/dev/null)" ]
+}
+payload() { tail -c +$((ORPHUS_OFFSET + 1)) "$self"; }
+verify() {   # once per file (a mark in $base), every time if $base is not usable
+    [ -n "$ORPHUS_SHA" ] && command -v sha256sum >/dev/null 2>&1 || return 0
+    [ -f "$base/$ORPHUS_ID.verified" ] && return 0
+    [ "$(payload | sha256sum | cut -c1-64)" = "$ORPHUS_SHA" ] || fail "$self: checksum mismatch (damaged or modified file)"
+    private_base 2>/dev/null && : > "$base/$ORPHUS_ID.verified" 2>/dev/null
+    return 0
+}
+run_in() {   # $1 = dir with av.sh; the bundled static bash works even with no bash at all
+    d="$1"; shift
+    if [ -x "$d/bin/bash" ] && "$d/bin/bash" -c : 2>/dev/null; then "$d/bin/bash" "$d/av.sh" "$@"
+    elif command -v bash >/dev/null 2>&1; then bash "$d/av.sh" "$@"
+    else echo "[FAIL] bash not found (and the bundled bin/bash does not run)" >&2; return 2; fi
+}
+umask 077
+if [ "$ORPHUS_KIND" = sqfs ] && [ "${ORPHUS_EXTRACT:-0}" != 1 ] && [ "$(id -u)" = 0 ]; then
+    for a in "$@"; do case "$a" in -u|--update|--setup)
+        fail "this one-file build runs read-only. To update its signatures: ORPHUS_EXTRACT=1 $self $* (unpacks it), or build a new .run" ;;
+    esac; done
+    verify
+    mp=$(mktemp -d /run/orphus.XXXXXX 2>/dev/null || mktemp -d "${TMPDIR:-/tmp}/orphus.XXXXXX") || fail "mktemp"
+    if mount -t squashfs -o loop,ro,nodev,nosuid,offset="$ORPHUS_OFFSET" "$self" "$mp" 2>/dev/null; then
+        if [ "${ORPHUS_RUN_INFO:-}" = 1 ]; then cat "$mp/BUNDLE.txt"; rc=0
+        else
+            trap 'sig=1' INT TERM HUP     # a handler, not "ignore": the scan still gets Ctrl+C
+            run_in "$mp" "$@"; rc=$?
         fi
+        umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null
+        rmdir "$mp" 2>/dev/null
+        exit $rc
     fi
-    if ! tail -n +"$line" "$self" | tar -xzof - -C "$tmp"; then
-        rm -rf "$tmp"; echo "[FAIL] $self: unpacking failed" >&2; exit 2
+    rmdir "$mp" 2>/dev/null
+    echo "[*] squashfs mount not possible here -> unpacking instead" >&2
+fi
+# unpack once, reuse afterwards
+dir="$base/$ORPHUS_ID"
+if [ ! -f "$dir/.ready" ]; then
+    private_base || fail "$base is a symlink, not ours or writable by others - set ORPHUS_HOME to a private dir"
+    verify
+    tmp=$(mktemp -d "$base/.unpack.XXXXXX") || exit 2
+    if [ "$ORPHUS_KIND" = sqfs ]; then
+        command -v unsquashfs >/dev/null 2>&1 || { rm -rf "$tmp"; fail "need root (to mount it) or unsquashfs (squashfs-tools) to unpack it"; }
+        unsquashfs -q -n -o "$ORPHUS_OFFSET" -d "$tmp/orphus" "$self" >/dev/null 2>&1 \
+          || unsquashfs -n -offset "$ORPHUS_OFFSET" -d "$tmp/orphus" "$self" >/dev/null 2>&1 \
+          || { rm -rf "$tmp"; fail "$self: unsquashfs failed (squashfs-tools 4.4+ needed for the offset option)"; }
+    else
+        payload | tar -xzof - -C "$tmp" || { rm -rf "$tmp"; fail "$self: unpacking failed"; }
     fi
-    rm -rf "$dir"; mv "$tmp/orphus" "$dir" && rm -rf "$tmp" && : > "$dir/.ready" || { echo "[FAIL] cannot place $dir" >&2; exit 2; }
+    rm -rf "$dir"; mv "$tmp/orphus" "$dir" && rm -rf "$tmp" && : > "$dir/.ready" || fail "cannot place $dir"
     echo "[*] Orphus unpacked to $dir" >&2
 fi
 if [ "${ORPHUS_RUN_INFO:-}" = 1 ]; then echo "$dir"; cat "$dir/BUNDLE.txt" 2>/dev/null; exit 0; fi
-# bin/bash from --setup is static: works where there is no bash at all
-if [ -x "$dir/bin/bash" ] && "$dir/bin/bash" -c : 2>/dev/null; then exec "$dir/bin/bash" "$dir/av.sh" "$@"; fi
-command -v bash >/dev/null 2>&1 || { echo "[FAIL] bash not found (and no working bundled bin/bash)" >&2; exit 2; }
-exec bash "$dir/av.sh" "$@"
-exit 2
-__ORPHUS_PAYLOAD_BELOW__
+run_in "$dir" "$@"
+exit $?
 ORPHUS_STUB_END
 }
 
