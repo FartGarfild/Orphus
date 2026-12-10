@@ -3333,6 +3333,31 @@ _yara_pack_id() {
     printf '%s' "$id"
 }
 
+# Proof that packing lost or changed nothing: every one-string rule of the
+# original must come back as exactly one string of a packed rule, byte for
+# byte, under the same file-type gate (any / PE / ELF), and every other
+# line must be there unchanged. Compared as sorted lists; any difference ->
+# the caller keeps the plain ruleset.
+_yara_pack_verify() {
+    local orig="$1" packed="$2" a b
+    a=$(mktemp 2>/dev/null) || return 1
+    b=$(mktemp 2>/dev/null) || { rm -f "$a"; return 1; }
+    bb awk '
+        /^rule [A-Za-z0-9_]+ \{ strings: \$a = \{ [^"]* \} condition: (\$a|uint16\(0\) == 0x5A4D and \$a|uint32\(0\) == 0x464c457f and \$a) \}$/ {
+            s = $0; sub(/^rule [A-Za-z0-9_]+ \{ strings: \$a = /, "", s)
+            c = s; sub(/^.* condition: /, "", c); sub(/ \}$/, "", c); sub(/ condition: .*$/, "", s)
+            print "S\t" ((c == "$a") ? "x" : (c ~ /5A4D/) ? "pe" : "elf") "\t" s; next }
+        { print "L\t" $0 }' "$orig" | LC_ALL=C sort > "$a"
+    bb awk '
+        /^rule orphus_clam_[a-z]+_(x|pe|elf)_[0-9]+ \{$/ { k = $2; sub(/^orphus_clam_[a-z]+_/, "", k); sub(/_[0-9]+$/, "", k); inb = 1; next }
+        inb && /^  \$s[0-9]+ = / { s = $0; sub(/^  \$s[0-9]+ = /, "", s); print "S\t" k "\t" s; next }
+        inb && /^}$/ { inb = 0; next }
+        inb { next }
+        { print "L\t" $0 }' "$packed" | LC_ALL=C sort > "$b"
+    if [ -s "$a" ] && cmp -s "$a" "$b"; then rm -f "$a" "$b"; return 0; fi
+    rm -f "$a" "$b"; return 1
+}
+
 # Faster ruleset: YARA walks EVERY rule's condition for EVERY file, so the
 # ~50 000 one-string rules converted from ClamAV cost ~1 ms per file even
 # when nothing matches (measured: 5341 WordPress files, 15 s -> 11 s with
@@ -3371,6 +3396,10 @@ _yara_build_fast() {
                     END { flush("x"); flush("pe"); flush("elf"); print "// packed " packed > "/dev/stderr" }
                 ' "$f" > "$m" 2>"$m.cnt" || { rm -f "$m" "$m.cnt"; return 0; }
                 nm=$(( nm + $(bb sed -n 's|^// packed ||p' "$m.cnt" 2>/dev/null || echo 0) )); rm -f "$m.cnt"
+                if ! _yara_pack_verify "$f" "$m"; then
+                    echo -e "${Y}  [*] ClamAV->YARA: packed copy of ${f##*/} does not match the original 1:1 -> plain ruleset (same results, slower)${Z}"
+                    rm -f "$m"; return 0
+                fi
                 fast+=("${a%%:*}:$m"); names+=("$a"); gens=$((gens + 1)) ;;
             *) fast+=("$a") ;;
         esac
