@@ -27,6 +27,15 @@
 #                          YARA/ClamAV packs in one go (see --packs below);
 #                          without --packs only the default pack (server)
 #                          is built.
+#   --bundle FILE           Pack this antivirus into ONE ready-to-run archive
+#                          (FILE, .tar.gz) and EXIT: av.sh, bin/ and the
+#                          COMPILED signatures (every pack in .cache/packs).
+#                          Unpack it on another server and scan right away:
+#                            tar xzf FILE && ./orphus/av.sh -d /path
+#                          With -u: update + compile first, then pack
+#                          (-u --packs full,server --bundle av.tgz).
+#   --bundle-sources        With --bundle: also the signature SOURCES, so the
+#                          next -u there only fetches what changed (bigger).
 #   -r, --max-ram MB        Max RAM limit in megabytes (default: 500). Enforced:
 #                            at start the worker count is cut to what fits; at
 #                            runtime, from 90% of the ceiling new yara starts
@@ -178,16 +187,6 @@
 #                                       archive (default: 2000)
 #                            Where archives are unpacked (RAM or disk) follows
 #                            --ram-dirs.
-#   --yara-engine ENGINE      Which engine runs the YARA rules (default: yara).
-#                              yara   the classic C engine (bin/yara, bin/yarac)
-#                              yarax  YARA-X, VirusTotal's Rust rewrite: put its
-#                                     "yr" binary into bin/yr (or \$PATH). Rules
-#                                     it cannot compile are left out one by one
-#                                     (--ignore-invalid-rules), so a few rules
-#                                     may differ from the classic engine. Its
-#                                     packs are kept apart (<pack>_yarax), so the
-#                                     two engines can be compared on one server.
-#                                     Also: env ORPHUS_YARA_ENGINE=yarax.
 #   --yara-mode MODE          How YARA runs (default: threads).
 #                              threads  one yara process for the whole scan with
 #                                       several threads (-p): workers hand it their
@@ -691,6 +690,8 @@ EXCLUDE_PATHS=()        # -X/--exclude PATH (repeatable): extra paths/dirs
                         # lives inline in collect_files(), not a
                         # separately-named function.
 DO_UPDATE=false
+BUNDLE_OUT=""           # --bundle FILE: ready-to-run archive (see make_bundle)
+BUNDLE_SOURCES=false    # --bundle-sources: also the signature sources
 USE_RAM=true
 ARCHIVE_USE_RAM=true   # captured separately from USE_RAM — see comment
                         # where it's set, in init_workers()
@@ -748,7 +749,6 @@ SANDBOX_USER="nobody"
 SANDBOX_MEM_KB=1048576  # 1GB, simple mode only
 SANDBOX_CPU_SEC=60
 YARA_MODE="threads"    # --yara-mode threads|workers (see _yara_ram_cap)
-YARA_ENGINE="${ORPHUS_YARA_ENGINE:-yara}"   # --yara-engine yara|yarax (see _yarax_shims)
 YARA_THREADS_ARG=""    # --yara-threads N (threads mode; default = number of workers)
 YARA_TIMEOUT_SEC=300   # --yara-timeout: abort a yara call after this many
 EXPLAIN_FILE=""           # --explain FILE: why is / isn't this file reported
@@ -1461,82 +1461,6 @@ detect_sha1() {
     else echo "none"; fi
 }
 
-# YARA-X ("yr") behind the two command lines the rest of the script already
-# speaks: "yara [flags] RULES TARGET" and "yarac [flags] [ns:]FILE... OUT".
-# The flags it uses mean the same in "yr scan" (-C -p -a -r -s -d
-# --scan-list); what differs is hidden in two tiny wrapper scripts:
-#   - "-d name=" must be a typed value in YARA-X: -d name=""
-#   - yarac's "FILES... OUT" is "yr compile -o OUT FILES..."
-#   - compile errors/warnings are re-printed in the classic
-#     "error: FILE(LINE): text" form the build code parses
-#   - invalid rules are dropped one by one (--ignore-invalid-rules) and
-#     regexes YARA accepts are allowed (--relaxed-re-syntax)
-# The compiled file keeps the name rules.yarc; the pack directory carries
-# the engine (<pack>_yarax), so the two formats never mix.
-YARAX_DIR=""
-_yarax_find() {
-    if [ -x "$SCRIPT_DIR/bin/yr" ]; then echo "$SCRIPT_DIR/bin/yr"
-    elif command -v yr &>/dev/null; then command -v yr
-    fi
-}
-_yarax_shims() {
-    [ -n "$YARAX_DIR" ] && [ -x "$YARAX_DIR/yara" ] && return 0
-    local yr d
-    yr=$(_yarax_find)
-    if [ -z "$yr" ]; then
-        echo -e "${R}[FAIL] --yara-engine yarax: no \"yr\" binary. Download YARA-X for your platform from https://github.com/VirusTotal/yara-x/releases and put it at ${SCRIPT_DIR}/bin/yr (chmod +x), or install it into \$PATH.${Z}" >&2
-        exit 1
-    fi
-    d="$SCRIPT_DIR/bin/yarax-shim"
-    mkdir -p "$d" 2>/dev/null && [ -w "$d" ] || d=$(mktemp -d "${TMPDIR:-/tmp}/av_yarax_shim.XXXXXX") || exit 1
-    cat > "$d/yara.$$" <<SHIM
-#!/bin/bash
-# generated by av.sh: yara command line -> "yr scan"
-a=()
-while [ \$# -gt 0 ]; do
-    case "\$1" in
-        -d) case "\$2" in *=) a+=(-d "\$2\\"\\"") ;; *) a+=(-d "\$2") ;; esac; shift 2 ;;
-        --version|-v) exec "$yr" --version ;;
-        *) a+=("\$1"); shift ;;
-    esac
-done
-exec "$yr" scan --disable-console-logs "\${a[@]}"
-SHIM
-    cat > "$d/yarac.$$" <<SHIM
-#!/bin/bash
-# generated by av.sh: yarac command line -> "yr compile"
-a=(); f=()
-while [ \$# -gt 0 ]; do
-    case "\$1" in
-        -d) case "\$2" in *=) a+=(-d "\$2\\"\\"") ;; *) a+=(-d "\$2") ;; esac; shift 2 ;;
-        --version|-v) exec "$yr" --version ;;
-        *) f+=("\$1"); shift ;;
-    esac
-done
-n=\${#f[@]}
-[ "\$n" -ge 2 ] || { echo "error: usage: yarac [ns:]FILE... OUT" >&2; exit 2; }
-out="\${f[\$((n-1))]}"; unset "f[\$((n-1))]"
-tmp="\$out"; [ "\$out" = /dev/null ] && tmp=\$(mktemp) 
-err=\$("$yr" compile --relaxed-re-syntax --ignore-invalid-rules "\${a[@]}" -o "\$tmp" "\${f[@]}" 2>&1 >/dev/null); rc=\$?
-[ "\$out" = /dev/null ] && rm -f "\$tmp"
-# rules YARA-X left out (--ignore-invalid-rules): listed next to the output
-ign=\$(printf '%s\n' "\$err" | sed -n 's/^  - \\([A-Za-z0-9_]*\\): .*/\\1/p')
-[ "\$out" != /dev/null ] && [ "\$rc" -eq 0 ] && printf '%s' "\${ign:+\$ign
-}" > "\$out.yarax_ignored"
-# "error[E012]: text" + " --> FILE:LINE:COL"  ->  "error: FILE(LINE): text"
-printf '%s\n' "\$err" | awk -v rc="\$rc" '
-    /^(error|warning)(\\[[A-Za-z0-9_]+\\])?: / { kind = (\$0 ~ /^error/ && rc != 0) ? "error" : "warning"; msg = \$0; sub(/^[a-z]+(\\[[A-Za-z0-9_]+\\])?: /, "", msg); code = \$0; pend = 1; next }
-    pend && /^ *--> / { loc = \$0; sub(/^ *--> /, "", loc); n = split(loc, p, ":"); line = p[n-1]; file = loc; sub(/:[0-9]+:[0-9]+\$/, "", file)
-        if (msg ~ /^duplicate rule/) { nm = msg; gsub(/^duplicate rule `|`.*\$/, "", nm); msg = "duplicated identifier \\"" nm "\\"" }
-        if (code ~ /slow_pattern/) msg = msg " (may slow down scanning)"
-        print kind ": " file "(" line "): " msg; pend = 0; next }
-    pend { print kind ": " msg; pend = 0 }' >&2
-exit \$rc
-SHIM
-    chmod +x "$d/yara.$$" "$d/yarac.$$" && mv -f "$d/yara.$$" "$d/yara" && mv -f "$d/yarac.$$" "$d/yarac" || exit 1
-    YARAX_DIR="$d"
-}
-
 # A bundled binary that cannot even start (built on a newer system and
 # copied here: missing libcrypto.so.3 / newer glibc) used to count as
 # "YARA present": every rule file then failed its check, the whole ruleset
@@ -1551,9 +1475,6 @@ _bin_runs() {   # $1 binary [$2 quiet] -> 0 runs; else warns (unless quiet)
 }
 
 detect_yara() {
-    if [ "$YARA_ENGINE" = "yarax" ]; then
-        _yarax_shims; echo "$YARAX_DIR/yara"; return
-    fi
     # YARA isn't part of busybox, but a bundled bin/yara (see --setup)
     # is preferred over a system install for the same reason as busybox:
     # a known, consistent binary rather than whatever's on $PATH. YARA now
@@ -1569,9 +1490,6 @@ detect_yara() {
 }
 
 detect_yarac() {
-    if [ "$YARA_ENGINE" = "yarax" ]; then
-        _yarax_shims; YARAC_BIN="$YARAX_DIR/yarac"; return
-    fi
     if [ -x "$SCRIPT_DIR/bin/yarac" ] && _bin_runs "$SCRIPT_DIR/bin/yarac"; then
         YARAC_BIN="$SCRIPT_DIR/bin/yarac"
     elif command -v yarac &>/dev/null && yarac --version >/dev/null 2>&1; then
@@ -2104,11 +2022,13 @@ parse_args() {
             --archive-max-mb|--archive-ram-max-mb|--archive-max-extract-mb|--archive-max-depth|--archive-max-files|\
             --yara-timeout|--yara-rules|--sandbox-mode|--offline-root|--audit-since|--long-time-threshold|\
             -b|--busybox|--busybox-url|--yara-url|--mb-key|--quarantine-dir|--quarantine-perm|--incremental-cache|\
-            --watch-interval|--max-hex-patterns|--batch-size|--heur-batch-size|--pe-batch-size|--yara-engine|--yara-mode|--yara-threads|--packs)
+            --watch-interval|--max-hex-patterns|--batch-size|--heur-batch-size|--pe-batch-size|--yara-engine|--yara-mode|--yara-threads|--packs|--bundle)
                 [ $# -ge 2 ] || { echo "[FAIL] $1 needs a value" >&2; exit 1; } ;;
         esac
         case "$1" in
             -u|--update)     DO_UPDATE=true; shift ;;
+            --bundle)        BUNDLE_OUT="$2"; shift 2 ;;
+            --bundle-sources) BUNDLE_SOURCES=true; shift ;;
             -r|--max-ram)    MAX_RAM_MB="$2"; shift 2 ;;
             -j|--workers)    WORKERS="$2"; WORKERS_EXPLICIT=1; shift 2 ;;
             -d|--dir)        ROOT_DIR="$2"; ROOT_DIR_EXPLICIT=1; shift 2 ;;
@@ -2135,9 +2055,10 @@ parse_args() {
             --archive-max-files)      _deprecated --archive-max-files "--archive-limits ,,,$2"; ARCHIVE_MAX_FILES="$2"; shift 2 ;;
             --yara-timeout)           YARA_TIMEOUT_SEC="$2"; YARA_TIMEOUT_SEC_EXPLICIT=1; shift 2 ;;
             --yara-engine)
+                # YARA-X was tried in 0.3.4 and dropped: no gain over YARA
                 case "${2:-}" in
-                    yara|yarax) YARA_ENGINE="$2" ;;
-                    *) echo "[FAIL] --yara-engine requires yara or yarax (got: '${2:-<missing>}')" >&2; exit 1 ;;
+                    yara) ;;
+                    *) echo "[FAIL] --yara-engine: YARA-X support was removed, only the classic YARA engine is used (drop the option)" >&2; exit 1 ;;
                 esac
                 shift 2 ;;
             --yara-mode)
@@ -2324,6 +2245,7 @@ normalize_args() {
     # into a symlinked root (www -> public_html scanned 0 files), and the
     # exclusions below are matched against what find prints.
     [ -n "$ROOT_DIR" ] && ROOT_DIR=$(_abs_path "$ROOT_DIR")
+    [ -n "$BUNDLE_OUT" ] && BUNDLE_OUT=$(_abs_path "$BUNDLE_OUT")
     [ -d "$ROOT_DIR" ] && ROOT_DIR=$(_phys_dir "$ROOT_DIR")
     [ -n "$SIGNATURES" ] && SIGNATURES=$(_abs_path "$SIGNATURES")
     [ -n "$QUARANTINE_DIR" ] && QUARANTINE_DIR=$(_abs_path "$QUARANTINE_DIR")
@@ -3401,7 +3323,6 @@ _yara_pack_id() {
     elif [ "$YARA_ALL" = true ]; then id="full"; else id=$(printf '%s' "$YARA_RULES_SPEC" | tr -c 'a-zA-Z0-9\n' '_'); fi
     [ -n "$CLAM_GROUPS_ARG" ] && id="${id}_g_$(printf '%s' "$CLAM_GROUPS_ARG" | tr -c 'a-zA-Z0-9\n' '_')"
     [ "$CLAM_PUA" = true ] && case "_${id}_" in *_pua_*) ;; *) id="${id}_pua" ;; esac
-    [ "$YARA_ENGINE" = "yarax" ] && id="${id}_yarax"
     printf '%s' "$id"
 }
 
@@ -3410,8 +3331,8 @@ _yara_pack_id() {
 # Prints the id of the SMALLEST fresh pack whose YARA categories and ClamAV
 # groups include all of the wanted ones (all=true only stands in for
 # all=true: it keeps rules the narrower profiles leave out on purpose,
-# so a full pack serves any profile, but not the other way round), built
-# for the same engine. Packs are wiped whenever the sources change, so one
+# so a full pack serves any profile, but not the other way round).
+# Packs are wiped whenever the sources change, so one
 # that is still there was compiled from the current signatures.
 # ORPHUS_PACK_SUPERSET=0 turns this off (always compile the exact pack).
 _pack_superset() {
@@ -3423,8 +3344,7 @@ _pack_superset() {
     for d in "$cdir/packs"/*/; do
         d=${d%/}; id=${d##*/}
         case "$id" in *.new.*|*.old.*) continue ;; esac
-        if [ "$YARA_ENGINE" = yarax ]; then case "$id" in *_yarax) ;; *) continue ;; esac
-        else case "$id" in *_yarax) continue ;; esac; fi
+        case "$id" in *_yarax) continue ;; esac   # left over from YARA-X (0.3.4)
         [ -s "$d/rules.yarc" ] || continue
         st=$(cat "$d/.stamp" 2>/dev/null) || continue
         [ "$st" = "$want" ] && continue
@@ -3873,6 +3793,14 @@ compile_signatures() {
     # our own auxiliary state files) — semantically correct (what we
     # actually care about IS whether any signature content changed) and
     # immune to unrelated files appearing alongside it.
+    # First run from a --bundle archive: unpacking gave every directory the
+    # time of unpacking (the archive holds files only), which would look
+    # like "sources changed" and recompile what the bundle brought compiled.
+    # The packed files kept their times, so mark the cache fresh once.
+    if [ -f "$SCRIPT_DIR/BUNDLE.txt" ] && [ "$sig_input" = "$SCRIPT_DIR/signatures" ] \
+       && [ -f "$compiled_flag" ] && [ ! -e "$cache_dir/.bundle_seen" ] && [ "$DO_UPDATE" != true ]; then
+        touch "$compiled_flag" 2>/dev/null && : > "$cache_dir/.bundle_seen" 2>/dev/null
+    fi
     local newest_src=""
     if [ -d "$sig_input" ]; then
         newest_src=$(bb find "$sig_input" -mindepth 1 -not -path '*/.cache/*' -not -path '*/kernel_refs*' \
@@ -4847,7 +4775,6 @@ EOF
         echo "  [*] Compiling the YARA ruleset: ${included} file(s)$([ -n "$gen_file" ] && echo ", incl. ${ngen} ClamAV-converted rule(s) — the ClamAV part alone can take several minutes (it is not stuck)")..."
         if [ "${#yara_ns_args[@]}" -gt 0 ] && _yara_compile_ns; then
             echo "  [*] YARA ruleset compiled in $(( $(date +%s) - t_c0 ))s"
-            [ -s "$out_dir/yara/rules.yarc.yarax_ignored" ] && echo "  [*] YARA-X left out $(grep -c . "$out_dir/yara/rules.yarc.yarax_ignored") rule(s) it cannot compile (list: <pack>/rules.yarc.yarax_ignored)"
             [ "${SLOW_DROPPED:-0}" -gt 0 ] && echo "  [*] ClamAV->YARA: ${SLOW_DROPPED} converted rule(s) left out as too general (yarac: may slow down scanning)"
         elif [ -s "$yara_index" ] && "$YARAC_BIN" "${yara_extvars[@]}" "$yara_index" "$out_dir/yara/rules.yarc" 2>/dev/null; then
             :
@@ -7244,6 +7171,80 @@ run_realtime_watch() {
 # 16. main() — single entry point; enforces init order so no module runs
 #     before its required globals are set.
 # ============================================================================
+# --bundle: one archive with everything a scan needs, so a server gets a
+# working scanner by unpacking it - no --setup build, no -u download, no
+# compile. Layout inside: orphus/av.sh, orphus/bin/, orphus/signatures/
+# (the default places, so no option is needed there). Left out: reports,
+# quarantine, the incremental cache (host specific), per-run and half-built
+# cache dirs; without --bundle-sources also the signature sources and the
+# rule-validation cache (a scan uses only the compiled .cache).
+# bin/ is built for THIS system: on an older one it may not start (newer
+# glibc / libcrypto) - av.sh then says so and uses the system yara, which
+# may not read rules.yarc of another YARA version. BUNDLE.txt in the
+# archive records where it was built.
+make_bundle() {
+    local out="$BUNDLE_OUT" sig="$SIGNATURES" cdir="$SIGNATURES/.cache" st list n p
+    if [ ! -f "$cdir/.compiled" ] || [ -z "$(ls -d "$cdir/packs"/*/ 2>/dev/null)" ]; then
+        echo -e "${R}[FAIL] --bundle: no compiled signatures in $cdir - run ./av.sh -u first (or add -u)${Z}" >&2; return 1
+    fi
+    case "$out" in *.tar.gz|*.tgz) ;; *) out="$out.tar.gz" ;; esac
+    if [ -L "$out" ] || [ -d "$out" ]; then
+        echo -e "${R}[FAIL] --bundle: $out is a symlink or a directory${Z}" >&2; return 1
+    fi
+    if ! _report_dir_private "$(dirname -- "$out")"; then
+        echo -e "${R}[FAIL] --bundle: $(dirname -- "$out") can be written by other users - choose another place${Z}" >&2; return 1
+    fi
+    case "$out/" in "$sig"/*) echo -e "${R}[FAIL] --bundle: put the archive outside the signatures dir${Z}" >&2; return 1 ;; esac
+    st=$(mktemp -d "${TMPDIR:-/tmp}/av_bundle.XXXXXX") || return 1
+    mkdir -p "$st/orphus"
+    ln -s "$SCRIPT_DIR/av.sh" "$st/orphus/av.sh"
+    [ -d "$SCRIPT_DIR/bin" ] && ln -s "$SCRIPT_DIR/bin" "$st/orphus/bin"
+    ln -s "$sig" "$st/orphus/signatures"
+    {
+        echo "Orphus AV Scanner $VERSION - ready-to-run bundle"
+        echo "built:    $(date '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null) on $(uname -srm 2>/dev/null)"
+        echo "os:       $( (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") || echo unknown)"
+        echo "glibc:    $(ldd --version 2>/dev/null | head -1)"
+        echo "yara:     ${YARA_CMD:-none} $("${YARA_CMD:-false}" --version 2>/dev/null)"
+        echo "packs:    $(ls "$cdir/packs" 2>/dev/null | grep -v '\.new\.\|\.old\.' | tr '\n' ' ')"
+        echo "sources:  $BUNDLE_SOURCES"
+        echo
+        echo "Run:      ./av.sh -d /path/to/scan    (the packs are used as they are)"
+        echo "Older OS: if bin/yara does not start there, run ./av.sh --setup"
+    } > "$st/orphus/BUNDLE.txt"
+    list="$st/list"
+    (
+        cd "$st" || exit 1
+        echo orphus/BUNDLE.txt; echo orphus/av.sh
+        [ -e orphus/bin ] && find -L orphus/bin -type f ! -path '*/yarax-shim/*' 2>/dev/null
+        if [ "$BUNDLE_SOURCES" = true ]; then
+            find -L orphus/signatures -type f \
+                ! -path 'orphus/signatures/.cache/run.*' ! -path 'orphus/signatures/.cache/packs/*.new.*' \
+                ! -path 'orphus/signatures/.cache/packs/*.old.*' ! -path 'orphus/signatures/.cache/packs/*_yarax/*' \
+                ! -name '.incremental_cache.tsv' ! -name '*.lock' ! -name .bundle_seen 2>/dev/null
+        else
+            find -L orphus/signatures/.cache -maxdepth 1 -type f ! -name '*.lock' ! -name .bundle_seen 2>/dev/null
+            find -L orphus/signatures/.cache/packs -mindepth 2 -maxdepth 2 -type f \
+                ! -path '*.new.*' ! -path '*.old.*' ! -path '*_yarax/*' 2>/dev/null
+            for p in ignore_sigs ignore_sigs.upstream; do [ -f "orphus/signatures/$p" ] && echo "orphus/signatures/$p"; done
+            [ -d orphus/signatures/kernel_refs ] && find -L orphus/signatures/kernel_refs -type f 2>/dev/null
+        fi
+        exit 0
+    ) > "$list" || { rm -rf "$st"; return 1; }
+    n=$(grep -c . "$list")
+    echo -e "[*] Packing ${n} file(s) into ${out} (packs: $(ls "$cdir/packs" | grep -v '\.new\.\|\.old\.\|_yarax$' | tr '\n' ' '))..."
+    rm -f "$out.tmp.$$"
+    if ( cd "$st" && tar -czhf "$out.tmp.$$" -T "$list" ) && mv -f "$out.tmp.$$" "$out"; then
+        rm -rf "$st"
+        echo -e "${G}[OK] Bundle: $out ($(du -h "$out" 2>/dev/null | cut -f1), sha256 $(sha256sum "$out" 2>/dev/null | cut -c1-64))${Z}"
+        echo -e "    On the server: tar xzf ${out##*/} && ./orphus/av.sh -d /path"
+        return 0
+    fi
+    rm -rf "$st" "$out.tmp.$$"
+    echo -e "${R}[FAIL] --bundle: tar failed${Z}" >&2
+    return 1
+}
+
 main() {
     detect_platform
     parse_args "$@"
@@ -7314,7 +7315,7 @@ main() {
     # MD5_CMD/STRINGS_CMD/FILE_CMD set here.
     init_toolchain
     YARA_CMD=$(detect_yara)
-    [ "$YARA_ENGINE" != yarax ] && [ -x "$SCRIPT_DIR/bin/yara" ] && [ "$YARA_CMD" != "$SCRIPT_DIR/bin/yara" ] && _bin_runs "$SCRIPT_DIR/bin/yara"
+    [ -x "$SCRIPT_DIR/bin/yara" ] && [ "$YARA_CMD" != "$SCRIPT_DIR/bin/yara" ] && _bin_runs "$SCRIPT_DIR/bin/yara"
     detect_yarac
     [ -x "$SCRIPT_DIR/bin/grep" ] && GREP_BIN="$SCRIPT_DIR/bin/grep"
 
@@ -7325,6 +7326,10 @@ main() {
         esac
         [ -n "$PACKS_SPEC" ] && _pack_apply "$PACKS_SPEC"
         [ "$YARA_ALL" = true ] && [ -z "$PACKS_SPEC" ] && PACK_ID="full"
+    fi
+
+    if [ -n "$BUNDLE_OUT" ] && [ "$DO_UPDATE" != true ]; then
+        make_bundle; exit $?
     fi
 
     # --update is a standalone action (like typical AV tools separate
@@ -7357,6 +7362,7 @@ main() {
             compile_signatures "$SIGNATURES" "$tmp_compile_dir"
         fi
         rm -rf "$tmp_compile_dir"
+        if [ -n "$BUNDLE_OUT" ]; then make_bundle || exit 1; fi
 
         echo -e "${C}[*] Update finished. Auto-scan after --update is disabled — run a scan as a separate command.${Z}"
         exit 0
@@ -7774,7 +7780,7 @@ init_worker_state() {
         HAS_YARA=true; YARA_TARGET="$SIG_DIR/yara/index.yar"
     fi
 
-    # YARA 4.0+ / YARA-X support --scan-list for batch scanning; older
+    # YARA 4.0+ supports --scan-list for batch scanning; older
     # builds don't and need the symlink-directory fallback in
     # process_yara_batch(). Probed once per worker, not once per batch.
     YARA_HAS_SCAN_LIST=false
@@ -9624,7 +9630,7 @@ process_yara_batch() {
     esac
 
     if [ "$YARA_HAS_SCAN_LIST" = true ]; then
-        # YARA 4.0+/YARA-X: --scan-list takes a plain text file of paths
+        # YARA 4.0+: --scan-list takes a plain text file of paths
         # (one per line) and scans them in one call with the ruleset
         # loaded/compiled ONCE for the whole batch — this is what LMD's own
         # docs point to for exactly this problem ("YARA CLI can't take a
@@ -10372,9 +10378,6 @@ run_yara_consumer() {
     local q="$REPORT_DIR/.yq" f p maxb batch=() finishing=false
     maxb=$(( BATCH_SIZE * ${YARA_THREADS:-1} ))
     [ "$maxb" -lt "$BATCH_SIZE" ] && maxb=$BATCH_SIZE
-    # YARA-X needs ~2 s to load a big ruleset on every call (classic yara:
-    # ~0.1 s), so it gets fewer, larger calls
-    case "$YARA_CMD" in */yarax-shim/yara|*av_yarax_shim.*/yara) maxb=$(( maxb * 8 )) ;; esac
     log "YARA consumer: 1 process x ${YARA_THREADS:-1} thread(s), up to $maxb files per call"
     while :; do
         batch=()
