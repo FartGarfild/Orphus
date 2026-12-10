@@ -756,6 +756,7 @@ MEDIA_FAST=false          # --media-fast: video/audio (by magic bytes) -> YARA o
 CLAM_PUA=false            # --clam-pua / pack item "pua": ClamAV PUA.* signatures (off by default)
 PACK_CLAM_ADD=""          # ClamAV groups added by a pack ("hosting+pe" -> pe)
 PACK_ID=""                # cache id of the selected pack (see _pack_apply)
+PACK_USED=""              # pack the scan really uses (a superset may stand in, see _pack_superset)
 RAM_DIRS="auto"           # --ram-dirs auto|none|all
 BATCH_SIZE_EXPLICIT=""    # --batch-size given: heuristic/PE batches follow it
 HEUR_BATCH_EXPLICIT=""; PE_BATCH_EXPLICIT=""   # old per-batch options given
@@ -1536,6 +1537,19 @@ SHIM
     YARAX_DIR="$d"
 }
 
+# A bundled binary that cannot even start (built on a newer system and
+# copied here: missing libcrypto.so.3 / newer glibc) used to count as
+# "YARA present": every rule file then failed its check, the whole ruleset
+# was dropped and only the self-test noticed. Now it must answer --version.
+_bin_runs() {   # $1 binary [$2 quiet] -> 0 runs; else warns (unless quiet)
+    "$1" --version >/dev/null 2>&1 && return 0
+    [ "${2:-}" = quiet ] && return 1
+    local why
+    why=$("$1" --version 2>&1 | head -1)
+    echo -e "${R}[WARN] $1 does not run on this system${why:+ ($why)} - built on another system or a library is missing. Rebuild it here: ./av.sh --setup${Z}" >&2
+    return 1
+}
+
 detect_yara() {
     if [ "$YARA_ENGINE" = "yarax" ]; then
         _yarax_shims; echo "$YARAX_DIR/yara"; return
@@ -1545,9 +1559,9 @@ detect_yara() {
     # a known, consistent binary rather than whatever's on $PATH. YARA now
     # also does the .ndb/.ldb hex-signature matching (see MODULE: ClamAV
     # format support) since grep -E -f cannot scale to that many patterns.
-    if [ -x "$SCRIPT_DIR/bin/yara" ]; then
+    if [ -x "$SCRIPT_DIR/bin/yara" ] && _bin_runs "$SCRIPT_DIR/bin/yara" quiet; then
         echo "$SCRIPT_DIR/bin/yara"
-    elif command -v yara &>/dev/null; then
+    elif command -v yara &>/dev/null && yara --version >/dev/null 2>&1; then
         echo "yara"
     else
         echo "none"
@@ -1558,9 +1572,9 @@ detect_yarac() {
     if [ "$YARA_ENGINE" = "yarax" ]; then
         _yarax_shims; YARAC_BIN="$YARAX_DIR/yarac"; return
     fi
-    if [ -x "$SCRIPT_DIR/bin/yarac" ]; then
+    if [ -x "$SCRIPT_DIR/bin/yarac" ] && _bin_runs "$SCRIPT_DIR/bin/yarac"; then
         YARAC_BIN="$SCRIPT_DIR/bin/yarac"
-    elif command -v yarac &>/dev/null; then
+    elif command -v yarac &>/dev/null && yarac --version >/dev/null 2>&1; then
         YARAC_BIN="yarac"
     else
         YARAC_BIN=""
@@ -1769,7 +1783,7 @@ install_yara_from_url() {
 
     local extract_dir="$workdir/extract"
     mkdir -p "$extract_dir"
-    if tar -xzf "$dest" -C "$extract_dir" 2>/dev/null || tar -xf "$dest" -C "$extract_dir" 2>/dev/null; then
+    if tar -xozf "$dest" -C "$extract_dir" 2>/dev/null || tar -xof "$dest" -C "$extract_dir" 2>/dev/null; then
         :
     elif command -v unzip &>/dev/null && unzip -q "$dest" -d "$extract_dir" 2>/dev/null; then
         :
@@ -2476,8 +2490,27 @@ init_workers() {
 init_quarantine() {
     [ "$QUARANTINE_ENABLED" = true ] || return 0
 
+    # Root moves malware into this dir and appends to its manifest: a dir
+    # (or parent) another user controls could redirect both (symlinked
+    # manifest.tsv -> /etc/passwd, the dir swapped for a symlink).
+    if [ -L "$QUARANTINE_DIR" ] || { [ -e "$QUARANTINE_DIR" ] && [ ! -d "$QUARANTINE_DIR" ]; }; then
+        echo -e "${R}[FAIL] Quarantine dir is a symlink or not a directory: $QUARANTINE_DIR${Z}" >&2; exit 1
+    fi
+    if ! _report_dir_private "$(dirname -- "$QUARANTINE_DIR")"; then
+        echo -e "${R}[FAIL] Quarantine dir's parent can be changed by other users: $(dirname -- "$QUARANTINE_DIR") - choose a directory owned by you/root${Z}" >&2; exit 1
+    fi
     mkdir -p "$QUARANTINE_DIR" 2>/dev/null
+    local _qo _qm _qf
+    _qo=$(stat -c %u "$QUARANTINE_DIR" 2>/dev/null); _qm=$(stat -c %a "$QUARANTINE_DIR" 2>/dev/null)
+    _qm="0000$_qm"; _qm="${_qm: -4}"
+    if { [ "$_qo" != "$(id -u)" ] && [ "$_qo" != 0 ]; } || (( 8#$_qm & 8#0022 )); then
+        echo -e "${R}[FAIL] Quarantine dir is owned or writable by another user (owner uid ${_qo:-?}, mode $_qm): $QUARANTINE_DIR${Z}" >&2; exit 1
+    fi
     chmod 700 "$QUARANTINE_DIR" 2>/dev/null
+    _qf="$QUARANTINE_DIR/manifest.tsv"
+    if [ -L "$_qf" ] || { [ -e "$_qf" ] && { [ ! -f "$_qf" ] || [ "$(stat -c %h "$_qf" 2>/dev/null)" != 1 ] || { [ "$(stat -c %u "$_qf" 2>/dev/null)" != "$(id -u)" ] && [ "$(stat -c %u "$_qf" 2>/dev/null)" != 0 ]; }; }; }; then
+        echo -e "${R}[FAIL] $_qf is a symlink, a hard link or not ours - refusing to append to it${Z}" >&2; exit 1
+    fi
 
     # If quarantine is inside the scan target, quarantined files could get
     # rescanned on the next pass (or by real-time watch).
@@ -2895,7 +2928,7 @@ update_signatures() {
     echo "[*] Maldet sigpack..."
     net_fetch "https://cdn.rfxn.com/downloads/maldet-sigpack.tgz" "$dl/maldet-sigpack.tgz" 15
     if [ -s "$dl/maldet-sigpack.tgz" ]; then
-        tar -xzf "$dl/maldet-sigpack.tgz" -C "$sig_dir/maldet" --strip-components=1 2>/dev/null || true
+        tar -xozf "$dl/maldet-sigpack.tgz" -C "$sig_dir/maldet" --strip-components=1 2>/dev/null || true
         echo "  ✓ Maldet: $(bb find "$sig_dir/maldet" -type f 2>/dev/null | bb wc -l | tr -d ' ') files"
         rm -f "$dl/maldet-sigpack.tgz"
     else
@@ -2910,8 +2943,8 @@ update_signatures() {
     if [ -s "$dl/main.cvd" ] && [ -s "$dl/daily.cvd" ]; then
     # Check it's actually a CVD, not an HTML block page from Cloudflare
     if head -c 11 "$dl/main.cvd" | grep -q "ClamAV-VDB"; then
-        dd if="$dl/main.cvd"  bs=512 skip=1 status=none 2>/dev/null | tar -xz -C "$clam_dir" 2>/dev/null || true
-        dd if="$dl/daily.cvd" bs=512 skip=1 status=none 2>/dev/null | tar -xz -C "$clam_dir" 2>/dev/null || true
+        dd if="$dl/main.cvd"  bs=512 skip=1 status=none 2>/dev/null | tar -xoz -C "$clam_dir" 2>/dev/null || true
+        dd if="$dl/daily.cvd" bs=512 skip=1 status=none 2>/dev/null | tar -xoz -C "$clam_dir" 2>/dev/null || true
         # FIX (real annoyance reported): files packed inside a .cvd's own
         # internal tar stream carry epoch-zero (1970-01-01) mtimes — a
         # property of ClamAV's own packaging, not something extraction
@@ -3372,6 +3405,48 @@ _yara_pack_id() {
     printf '%s' "$id"
 }
 
+# A compiled pack that already holds everything another profile needs.
+# $1 = cache dir, $2 = the pack stamp wanted ("cfN|yara=a,b;all=x|g1 g2").
+# Prints the id of the SMALLEST fresh pack whose YARA categories and ClamAV
+# groups include all of the wanted ones (all=true only stands in for
+# all=true: it keeps rules the narrower profiles leave out on purpose,
+# so a full pack serves any profile, but not the other way round), built
+# for the same engine. Packs are wiped whenever the sources change, so one
+# that is still there was compiled from the current signatures.
+# ORPHUS_PACK_SUPERSET=0 turns this off (always compile the exact pack).
+_pack_superset() {
+    [ "${ORPHUS_PACK_SUPERSET:-1}" = 0 ] && return 1
+    local cdir="$1" want="$2" d st id best="" bsz="" sz
+    local w_cf w_y w_all w_g o_cf o_y o_all o_g c ok
+    IFS='|' read -r w_cf w_y w_g <<< "$want"
+    w_all=${w_y##*;all=}; w_y=${w_y%%;all=*}; w_y=${w_y#yara=}
+    for d in "$cdir/packs"/*/; do
+        d=${d%/}; id=${d##*/}
+        case "$id" in *.new.*|*.old.*) continue ;; esac
+        if [ "$YARA_ENGINE" = yarax ]; then case "$id" in *_yarax) ;; *) continue ;; esac
+        else case "$id" in *_yarax) continue ;; esac; fi
+        [ -s "$d/rules.yarc" ] || continue
+        st=$(cat "$d/.stamp" 2>/dev/null) || continue
+        [ "$st" = "$want" ] && continue
+        IFS='|' read -r o_cf o_y o_g <<< "$st"
+        o_all=${o_y##*;all=}; o_y=${o_y%%;all=*}; o_y=${o_y#yara=}
+        [ "$o_cf" = "$w_cf" ] || continue
+        [ "$w_all" = true ] && [ "$o_all" != true ] && continue
+        ok=true
+        for c in $(printf '%s' "$w_y" | tr ',' ' '); do
+            case ",$o_y," in *",$c,"*) ;; *) ok=false; break ;; esac
+        done
+        [ "$ok" = true ] || continue
+        for c in $w_g; do
+            case " $o_g " in *" $c "*) ;; *) ok=false; break ;; esac
+        done
+        [ "$ok" = true ] || continue
+        sz=$(bb wc -c < "$d/rules.yarc" 2>/dev/null | tr -d ' ')
+        if [ -z "$best" ] || [ "${sz:-0}" -lt "${bsz:-0}" ]; then best="$id"; bsz="${sz:-0}"; fi
+    done
+    [ -n "$best" ] && printf '%s' "$best"
+}
+
 # Part of the signature-cache key: switching profile must recompile.
 _yara_profile_key() {
     [ -z "$YARA_CATS" ] && _yara_expand_profile
@@ -3812,6 +3887,16 @@ compile_signatures() {
     local wipe_packs=false
     { [ "$DO_UPDATE" = true ] || [ -n "$newest_src" ] || [ "$cached_version" != "$cache_stamp" ]; } && wipe_packs=true
 
+    # No compiled pack for this profile, but a bigger one is there (e.g. -u
+    # built 'full' and this scan asks for 'server'): scan with that instead
+    # of compiling on the server. Only for scans, never for -u itself.
+    local sup=""
+    PACK_USED="$pack_id"
+    if [ "$wipe_packs" = false ] && [ -f "$compiled_flag" ] && [ "$cached_pack_stamp" != "$pack_stamp" ] \
+       && [ "$DO_UPDATE" != true ] && [ "${UPDATING:-false}" != true ] && sup=$(_pack_superset "$cache_dir" "$pack_stamp") && [ -n "$sup" ]; then
+        echo -e "${C}[*] No compiled pack '$pack_id' yet -> using the compiled pack '$sup', which includes all of its rules (no recompile; it may report a few more matches). To build '$pack_id' itself: ./av.sh -u --packs ${PACKS_SPEC:-$pack_id}${Z}"
+        pack_id="$sup"; pack_dir="$cache_dir/packs/$sup"; cached_pack_stamp="$pack_stamp"; PACK_USED="$sup"
+    fi
     if [ "$wipe_packs" = false ] && [ -f "$compiled_flag" ] && [ "$cached_pack_stamp" = "$pack_stamp" ]; then
         echo -e "[*] Signatures already compiled -> reusing cache ($cache_dir, pack '$pack_id')"
         mkdir -p "$out_dir" "$out_dir/yara"
@@ -4935,6 +5020,11 @@ _sweep_stale_shm_dirs() {
              "${TMPDIR:-/tmp}"/av_arch_* "${TMPDIR:-/tmp}"/av_chroot.* "${TMPDIR:-/tmp}"/av_scan_* \
              "${TMPDIR:-/tmp}"/av_filtered_*; do
         [ -e "$d" ] || continue
+        # names in /tmp and /dev/shm can be made by anyone: only ever touch
+        # our own (a planted .lock FIFO could hang flock, a planted dir
+        # would be deleted as root)
+        [ -L "$d" ] && continue
+        [ -O "$d" ] || continue
         base=$(basename "$d")
         case "$base" in
             av_scan_*|av_sigs_*)   pid="${base#av_*_}"; pid="${pid%%_*}" ;;
@@ -6020,7 +6110,7 @@ init_incremental_cache() {
 # the next run has a cache again.
 _incremental_sig_stamp() {
     local cdir="${SIGNATURES}/.cache" pid t_c t_p t_i
-    pid=$(_yara_pack_id 2>/dev/null)
+    pid=${PACK_USED:-$(_yara_pack_id 2>/dev/null)}
     t_c=$(bb stat -c %y "$cdir/.compiled" 2>/dev/null)
     t_p=$(cat "$cdir/packs/$pid/.stamp" 2>/dev/null)
     t_i=$(bb stat -c %y "$IGNORE_SIGS_FILE" 2>/dev/null)
@@ -6225,7 +6315,11 @@ collect_files() {
         excl+=(-path "$p" -o -path "${p%/}/*")
     done
     excl+=(-o \( -path '/dev/*' ! -path /dev/shm ! -path '/dev/shm/*' \))
-    excl+=(-o -path '/dev/shm/av_scan_*' -o -path '/dev/shm/av_sigs_*' -o -path '/tmp/av_scan_*')
+    # our own work dirs (signature copies would match every rule) - but only
+    # ones owned by the scanning user: anyone can create /tmp/av_scan_x and
+    # keep malware there, and that must still be scanned
+    local _me; _me=$(id -u)
+    excl+=(-o \( \( -path '/dev/shm/av_scan_*' -o -path '/dev/shm/av_sigs_*' -o -path '/tmp/av_scan_*' \) -user "$_me" \))
     excl+=(\) -prune -o)
 
     # FIX (real bug found, pre-existing — not introduced by incremental
@@ -6371,7 +6465,7 @@ run_explain() {
     printf '%s\t%s\t%s\n' "$(stat -c %s "$f" 2>/dev/null || wc -c < "$f" | tr -d ' ')" "$(stat -c %a "$f" 2>/dev/null || echo 644)" "$f" \
         > "$WORK_DIR/reports/pool_explain.txt"
     echo -e "${B}[*] Explaining: $f${Z}"
-    echo -e "    pack '$(_yara_pack_id)', ClamAV groups: ${CLAM_GROUPS:-?}, deep: ${DEEP_MODE}, -m ${MAX_SCAN_MB} MB, media-fast: ${MEDIA_FAST}"
+    echo -e "    pack '${PACK_USED:-$(_yara_pack_id)}', ClamAV groups: ${CLAM_GROUPS:-?}, deep: ${DEEP_MODE}, -m ${MAX_SCAN_MB} MB, media-fast: ${MEDIA_FAST}"
     AV_EXPLAIN=1 "$WORKER_BASH" "$WORKER_FILE" \
         "$WORK_DIR/reports/pool_explain.txt" "explain" "$WORK_DIR/reports" \
         "$SIG_DIR" "$MAX_SCAN_MB" "$OS" \
@@ -7220,6 +7314,7 @@ main() {
     # MD5_CMD/STRINGS_CMD/FILE_CMD set here.
     init_toolchain
     YARA_CMD=$(detect_yara)
+    [ "$YARA_ENGINE" != yarax ] && [ -x "$SCRIPT_DIR/bin/yara" ] && [ "$YARA_CMD" != "$SCRIPT_DIR/bin/yara" ] && _bin_runs "$SCRIPT_DIR/bin/yara"
     detect_yarac
     [ -x "$SCRIPT_DIR/bin/grep" ] && GREP_BIN="$SCRIPT_DIR/bin/grep"
 
@@ -7235,6 +7330,7 @@ main() {
     # --update is a standalone action (like typical AV tools separate
     # update from scan): update signatures, then exit, no auto-scan.
     if [ "$DO_UPDATE" = true ]; then
+        UPDATING=true   # -u builds the exact packs asked for (no superset stand-in)
         update_signatures "$SIGNATURES" "$MB_KEY"
 
         # Compile right away (not a scan — no target files touched) so the
@@ -9320,7 +9416,7 @@ quarantine_file() {
     # Manifest for restore: original_path <TAB> quarantined_file <TAB>
     # threat_type <TAB> unix_time. Restore = mv "$qfile" "$src" (check first
     # that the original directory is still what you expect, not a symlink).
-    printf '%s\t%s\t%s\t%s\n' "$src" "$qfile" "$type" "$ts" >> "${QUARANTINE_DIR}/manifest.tsv"
+    _safe_append "${QUARANTINE_DIR}/manifest.tsv" "$(printf '%s\t%s\t%s\t%s' "$src" "$qfile" "$type" "$ts")"
     log "QUARANTINED: $src -> $qfile ($type)"
 }
 
