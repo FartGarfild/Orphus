@@ -2344,9 +2344,16 @@ _yara_ram_cap() {
         _YARA_SLOTS_SHOWN=$YARA_SLOTS
     else
         YARA_SLOTS=1
-        # default: one thread per worker, but not more than CPUs (more threads
-        # than cores only make each batch slower, closer to the yara timeout)
-        local tdef=$WORKERS; [ "$tdef" -gt "$cpus" ] && tdef=$cpus
+        # default: one thread per CPU. The threads share one ruleset (measured
+        # 96 MB at -p 1, 111 MB at -p 3), and hashing is done long before
+        # YARA, so tying threads to -j left e.g. 1 thread on a 3-core box
+        # whose auto -j was 1 (RAM): YARA alone set the scan time. An
+        # explicit -j or --low-priority still means "keep the load down":
+        # one thread per worker then, as before.
+        local tdef=$cpus
+        if [ -n "$WORKERS_EXPLICIT" ] || [ "$LOW_PRIORITY" = true ]; then
+            tdef=$WORKERS; [ "$tdef" -gt "$cpus" ] && tdef=$cpus
+        fi
         YARA_THREADS=${YARA_THREADS_ARG:-${AV_YARA_THREADS:-$tdef}}
         [ "$YARA_THREADS" -lt 1 ] 2>/dev/null && YARA_THREADS=1
         [ "$YARA_THREADS" -gt 32 ] && YARA_THREADS=32      # yara's own limit (YR_MAX_THREADS)
@@ -3326,6 +3333,62 @@ _yara_pack_id() {
     printf '%s' "$id"
 }
 
+# Faster ruleset: YARA walks EVERY rule's condition for EVERY file, so the
+# ~50 000 one-string rules converted from ClamAV cost ~1 ms per file even
+# when nothing matches (measured: 5341 WordPress files, 15 s -> 11 s with
+# this). Here the one-string rules of each group are packed 1000 per rule
+# ("any of them", the same file-type check as before), and the scan uses
+# that set (rules.yarc). Only when one of these packed rules matches, the
+# file is checked again against the original per-signature rules
+# (clamnames.yarc) to get the real signature name - so reports, ignore_sigs
+# and quarantine see exactly the same names as before. Anything that goes
+# wrong here keeps the plain ruleset. ORPHUS_CLAM_MERGE=0 turns it off.
+_yara_build_fast() {
+    [ "${ORPHUS_CLAM_MERGE:-1}" = 0 ] && return 0
+    local yd="$out_dir/yara" a f g m nm=0 fast=() names=() gens=0
+    for a in "${yara_ns_args[@]}"; do
+        f="${a#*:}"
+        case "${f##*/}" in
+            generated_ndb_ldb.*.yar)
+                g="${f##*/generated_ndb_ldb.}"; g="${g%.yar}"; m="${f%.yar}.packed.yar"
+                bb awk -v g="$g" -v CH=1000 '
+                    function flush(k,   c) {
+                        if (n[k] == 0) return
+                        c = (k == "x") ? "any of them" : (k == "pe") ? "uint16(0) == 0x5A4D and any of them" : "uint32(0) == 0x464c457f and any of them"
+                        printf "rule orphus_clam_%s_%s_%d {\n strings:\n%s condition:\n  %s\n}\n", g, k, ++part[k], buf[k], c
+                        n[k] = 0; buf[k] = ""; packed++
+                    }
+                    /^rule [A-Za-z0-9_]+ \{ strings: \$a = \{ [^"]* \} condition: (\$a|uint16\(0\) == 0x5A4D and \$a|uint32\(0\) == 0x464c457f and \$a) \}$/ {
+                        s = $0; sub(/^rule [A-Za-z0-9_]+ \{ strings: \$a = /, "", s)
+                        c = s; sub(/^.* condition: /, "", c); sub(/ \}$/, "", c)
+                        sub(/ condition: .*$/, "", s)
+                        k = (c == "$a") ? "x" : (c ~ /5A4D/) ? "pe" : "elf"
+                        buf[k] = buf[k] "  $s" (++n[k]) " = " s "\n"
+                        if (n[k] >= CH) flush(k)
+                        next
+                    }
+                    { print }
+                    END { flush("x"); flush("pe"); flush("elf"); print "// packed " packed > "/dev/stderr" }
+                ' "$f" > "$m" 2>"$m.cnt" || { rm -f "$m" "$m.cnt"; return 0; }
+                nm=$(( nm + $(bb sed -n 's|^// packed ||p' "$m.cnt" 2>/dev/null || echo 0) )); rm -f "$m.cnt"
+                fast+=("${a%%:*}:$m"); names+=("$a"); gens=$((gens + 1)) ;;
+            *) fast+=("$a") ;;
+        esac
+    done
+    [ "$gens" -gt 0 ] && [ "$nm" -gt 0 ] || return 0
+    local t0; t0=$(date +%s)
+    if "$YARAC_BIN" "${yara_extvars[@]}" "${names[@]}" "$yd/clamnames.yarc.tmp" >/dev/null 2>&1 \
+       && "$YARAC_BIN" "${yara_extvars[@]}" "${fast[@]}" "$yd/rules.fast.tmp" >/dev/null 2>&1 \
+       && [ -s "$yd/rules.fast.tmp" ] && [ -s "$yd/clamnames.yarc.tmp" ]; then
+        mv -f "$yd/clamnames.yarc.tmp" "$yd/clamnames.yarc" && mv -f "$yd/rules.fast.tmp" "$yd/rules.yarc"
+        echo "  [*] ClamAV->YARA: one-string rules packed into ${nm} rule(s) for scanning, per-signature names kept for reports ($(( $(date +%s) - t0 ))s)"
+    else
+        rm -f "$yd/clamnames.yarc.tmp" "$yd/rules.fast.tmp" "$yd/clamnames.yarc"
+        echo -e "${Y}  [*] ClamAV->YARA: packing the rules for speed failed -> plain ruleset (slower scan, same results)${Z}"
+    fi
+    return 0
+}
+
 # A compiled pack that already holds everything another profile needs.
 # $1 = cache dir, $2 = the pack stamp wanted ("cfN|yara=a,b;all=x|g1 g2").
 # Prints the id of the SMALLEST fresh pack whose YARA categories and ClamAV
@@ -3839,6 +3902,7 @@ compile_signatures() {
         done
         if [ -s "$pack_dir/rules.yarc" ]; then
             _sig_place "$pack_dir/rules.yarc" "$out_dir/yara/rules.yarc"
+            [ -s "$pack_dir/clamnames.yarc" ] && _sig_place "$pack_dir/clamnames.yarc" "$out_dir/yara/clamnames.yarc"
         else
             # no compiled set (no yarac when the pack was built): text fallback
             for f in "$pack_dir"/*.yar "$pack_dir"/*.yara; do
@@ -4775,6 +4839,7 @@ EOF
         echo "  [*] Compiling the YARA ruleset: ${included} file(s)$([ -n "$gen_file" ] && echo ", incl. ${ngen} ClamAV-converted rule(s) — the ClamAV part alone can take several minutes (it is not stuck)")..."
         if [ "${#yara_ns_args[@]}" -gt 0 ] && _yara_compile_ns; then
             echo "  [*] YARA ruleset compiled in $(( $(date +%s) - t_c0 ))s"
+            _yara_build_fast
             [ "${SLOW_DROPPED:-0}" -gt 0 ] && echo "  [*] ClamAV->YARA: ${SLOW_DROPPED} converted rule(s) left out as too general (yarac: may slow down scanning)"
         elif [ -s "$yara_index" ] && "$YARAC_BIN" "${yara_extvars[@]}" "$yara_index" "$out_dir/yara/rules.yarc" 2>/dev/null; then
             :
@@ -7776,6 +7841,7 @@ init_worker_state() {
         :
     elif [ -f "$SIG_DIR/yara/rules.yarc" ]; then
         HAS_YARA=true; YARA_TARGET="$SIG_DIR/yara/rules.yarc"
+        [ -s "$SIG_DIR/yara/clamnames.yarc" ] && YARA_NAMES="$SIG_DIR/yara/clamnames.yarc"
     elif [ -f "$SIG_DIR/yara/index.yar" ]; then
         HAS_YARA=true; YARA_TARGET="$SIG_DIR/yara/index.yar"
     fi
@@ -8939,6 +9005,7 @@ _archive_batch_yara_check() {
         yara_out=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${yflags[@]}" --scan-list "$YARA_TARGET" "$listfile" 2>/dev/null)
         _yslot_rel
         rm -f "$listfile"
+        yara_out=$(_yara_fix_names "$yara_out" "${yflags[@]}")
     else
         local tmpdir2
         tmpdir2=$(mktemp -d 2>/dev/null) || return
@@ -8950,6 +9017,7 @@ _archive_batch_yara_check() {
         _yslot_acq
         raw=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${yflags[@]}" -r "$YARA_TARGET" "$tmpdir2" 2>/dev/null)
         _yslot_rel
+        raw=$(_yara_fix_names "$raw" "${yflags[@]}")
         if [ -n "$raw" ]; then
             yara_out=$(while IFS= read -r l; do
                 [ -z "$l" ] && continue
@@ -9535,6 +9603,7 @@ _yara_bisect_slow_batch() {
         out=$(timeout $(( short_timeout + 2 )) $YARA_CMD "${yflags2[@]}" "$YARA_TARGET" "$f" 2>/dev/null)
         _yslot_rel
         local frc=$?
+        out=$(_yara_fix_names "$out" "${yflags2[@]}")
         t1=$(_now_ms)
         if [ "$frc" -ge 128 ]; then
             # killed again, now on its own: this file is the one that needs
@@ -9618,6 +9687,40 @@ _yslot_rel() {
     return $rc
 }
 
+# Worker side: yara output -> the same output with every packed ClamAV rule
+# (orphus_clam_*) replaced by the matching per-signature rules. $1 = output,
+# rest = the yara flags of the first call (-s, -a, -d, -C ...). A path that
+# the second pass cannot name keeps the packed line (still a detection).
+_yara_fix_names() {
+    local out="$1"; shift
+    case "$out" in *orphus_clam_*) ;; *) printf '%s' "$out"; return 0 ;; esac
+    if [ -z "${YARA_NAMES:-}" ] || [ ! -s "$YARA_NAMES" ]; then printf '%s' "$out"; return 0; fi
+    local lf keep named
+    lf=$(mktemp 2>/dev/null) || { printf '%s' "$out"; return 0; }
+    keep=$(printf '%s\n' "$out" | bb awk -v lf="$lf" '
+        /^0x[0-9a-fA-F]+:/ { if (!skip) print; next }
+        { skip = ($1 ~ /^orphus_clam_/)
+          if (skip) { p = $0; sub(/^[^ ]+ /, "", p); if (!(p in seen)) { seen[p] = 1; print p > lf } }
+          else print }')
+    _yslot_acq
+    named=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "$@" --scan-list "$YARA_NAMES" "$lf" 2>/dev/null)
+    _yslot_rel
+    local p miss=""
+    while IFS= read -r p; do
+        [ -z "$p" ] && continue
+        case "$named" in *" $p"*) ;; *) miss=1 ;; esac
+    done < "$lf"
+    rm -f "$lf"
+    if [ -n "$miss" ]; then
+        # keep the packed lines of the paths the second pass did not name
+        named="$named"$'\n'"$(printf '%s\n' "$out" | bb awk -v nm="$named" '
+            BEGIN { n = split(nm, L, "\n"); for (i = 1; i <= n; i++) { q = L[i]; if (q !~ /^0x/) { sub(/^[^ ]+ /, "", q); got[q] = 1 } } }
+            /^0x[0-9a-fA-F]+:/ { if (pr) print; next }
+            { pr = 0; if ($1 ~ /^orphus_clam_/) { q = $0; sub(/^[^ ]+ /, "", q); if (!(q in got)) { pr = 1; print } } }')"
+    fi
+    printf '%s\n%s' "$keep" "$named" | bb awk 'NF'
+}
+
 process_yara_batch() {
     [ $# -eq 0 ] || [ "$HAS_YARA" = false ] || [ "$YARA_CMD" = "none" ] && return
     _ram_gate
@@ -9656,6 +9759,7 @@ process_yara_batch() {
         yrc=$?
         local t1; t1=$(_now_ms)
         rm -f "$listfile"
+        yara_out=$(_yara_fix_names "$yara_out" "${yara_flags[@]}")
 
         # yara died from a signal (>= 128; a plain timeout is 124): killed by
         # the RAM limiter or by the kernel's OOM killer. Its output is empty
@@ -9693,6 +9797,7 @@ process_yara_batch() {
         _yslot_acq
         yara_out=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${yara_flags[@]}" -r "$YARA_TARGET" "$tmpdir" 2>/dev/null)
         _yslot_rel
+        yara_out=$(_yara_fix_names "$yara_out" "${yara_flags[@]}")
         # Symlink names don't map back to real paths 1:1 in this fallback
         # path (RANDOM-suffixed to avoid collisions) — resolve via readlink.
         if [ -n "$yara_out" ]; then
@@ -9871,8 +9976,9 @@ _check_b64_payload() {
             local yara_flags3=(-d filename= -d filepath= -d extension= -p "${YARA_THREADS:-1}" -a "$YARA_TIMEOUT_SEC") yhit
             case "$YARA_TARGET" in *.yarc) yara_flags3+=(-C) ;; esac
             _yslot_acq
-            yhit=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${yara_flags3[@]}" "$YARA_TARGET" "$b64tmp" 2>/dev/null | head -1 | awk '{print $1}')
+            yhit=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${yara_flags3[@]}" "$YARA_TARGET" "$b64tmp" 2>/dev/null)
             _yslot_rel
+            yhit=$(_yara_fix_names "$yhit" "${yara_flags3[@]}" | head -1 | awk '{print $1}')
             [ -n "$yhit" ] && threat "SUSPICIOUS_B64_PAYLOAD" "$file" "decoded=${dtype}|yara=${yhit}|b64=${chunk:0:20}..."
         else
             threat "SUSPICIOUS_B64_PAYLOAD" "$file" "decoded=${dtype}|b64=${chunk:0:20}..."
@@ -10119,6 +10225,7 @@ explain_file_header() {
         local yf=(-s -d filename= -d filepath= -d extension= -a "$YARA_TIMEOUT_SEC")
         case "$YARA_TARGET" in *.yarc) yf+=(-C) ;; esac
         lines=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${yf[@]}" "$YARA_TARGET" "$f" 2>/dev/null)
+        lines=$(_yara_fix_names "$lines" "${yf[@]}")
         if [ -z "$lines" ]; then echo "  no rule matches"
         else
             printf '%s\n' "$lines" | bb awk '
