@@ -34,6 +34,10 @@
 #                            tar xzf FILE && ./orphus/av.sh -d /path
 #                          With -u: update + compile first, then pack
 #                          (-u --packs full,server --bundle av.tgz).
+#                          FILE ending in .run: ONE executable file instead,
+#                          like an AppImage: ./orphus.run -d /path works by
+#                          itself (unpacks once to /var/lib/orphus/, or
+#                          ~/.cache/orphus/ for non-root; ORPHUS_HOME=dir).
 #   --bundle-sources        With --bundle: also the signature SOURCES, so the
 #                          next -u there only fetches what changed (bigger).
 #   -r, --max-ram MB        Max RAM limit in megabytes (default: 500). Enforced:
@@ -965,7 +969,9 @@ cpu_count() {
 }
 
 now_ms() {
-    date +%s%3N 2>/dev/null || echo $(( $(date +%s) * 1000 ))
+    local _ms; _ms=$(date +%s%3N 2>/dev/null)
+    # busybox date prints "...%3N" literally (rc 0): seconds * 1000 then
+    case "$_ms" in ''|*[!0-9]*) echo $(( $(date +%s) * 1000 )) ;; *) echo "$_ms" ;; esac
 }
 
 # ============================================================================
@@ -1770,11 +1776,23 @@ build_yara_from_source() {
 
     (
         cd "$workdir/yara-${version}" || exit 1
-        echo "[*] Configuring (static libyara, dynamic libcrypto/libc/libm only)..."
+        echo "[*] Configuring (static libyara)..."
         ./bootstrap.sh >/dev/null 2>&1
         ./configure --disable-shared --enable-static >"$logdir/configure.log" 2>&1 || exit 1
         echo "[*] Building (this can take a minute)..."
-        make -j"$(nproc 2>/dev/null || echo 2)" >"$logdir/make.log" 2>&1 || exit 1
+        # Fully static first (libc + libcrypto inside): runs on any x86_64
+        # Linux - older distros, SystemRescue, a --bundle .run copied
+        # anywhere. Needs libcrypto.a (libssl-dev on Debian/Ubuntu); without
+        # it, the old build (system libc/libcrypto, runs only on systems as
+        # new as this one).
+        if make -j"$(nproc 2>/dev/null || echo 2)" LDFLAGS="-all-static" >"$logdir/make.log" 2>&1 \
+           && ./yara --version >/dev/null 2>&1; then
+            echo "[*] Fully static build (portable)"
+        else
+            echo "[*] Static link not possible here -> build linked to this system's libc/libcrypto (not portable)"
+            make clean >/dev/null 2>&1
+            make -j"$(nproc 2>/dev/null || echo 2)" >"$logdir/make.log" 2>&1 || exit 1
+        fi
         strip ./yara ./yarac 2>/dev/null || true
     )
     local build_rc=$?
@@ -4210,7 +4228,11 @@ EOF
                 a = (a * 33 + c) % 2147483647
                 b = (b * 65599 + c) % 2147483629
             }
-            return "s_" r "_" kind sprintf("%08x", (a + b) % 4294967296)
+            # two 16-bit halves: busybox awk (and some mawk builds) print
+            # %x of a value >= 2^31 as 80000000, which gave EVERY rule the
+            # same suffix. Same digits as before wherever %08x worked.
+            h = (a + b) % 4294967296
+            return "s_" r "_" kind sprintf("%04x%04x", int(h / 65536), h % 65536)
         }
     '
 
@@ -6466,7 +6488,7 @@ split_pools() {
 # falls back too, matching the previous (imperfect but not worse) behavior.
 _launch_grouped() {
     if [ "$HAS_SETSID" = true ]; then
-        setsid "$@" &
+        setsid -- "$@" &   # "--": busybox setsid would reorder the worker's own -x arguments
     else
         "$@" &
     fi
@@ -7281,10 +7303,12 @@ make_bundle() {
     if [ ! -f "$cdir/.compiled" ] || [ -z "$(ls -d "$cdir/packs"/*/ 2>/dev/null)" ]; then
         echo -e "${R}[FAIL] --bundle: no compiled signatures in $cdir - run ./av.sh -u first (or add -u)${Z}" >&2; return 1
     fi
-    case "$out" in *.tar.gz|*.tgz) ;; *) out="$out.tar.gz" ;; esac
+    local run=false
+    case "$out" in *.run) run=true ;; *.tar.gz|*.tgz) ;; *) out="$out.tar.gz" ;; esac
     if [ -L "$out" ] || [ -d "$out" ]; then
         echo -e "${R}[FAIL] --bundle: $out is a symlink or a directory${Z}" >&2; return 1
     fi
+    [ -d "$(dirname -- "$out")" ] || mkdir -p -m 700 "$(dirname -- "$out")" 2>/dev/null
     if ! _report_dir_private "$(dirname -- "$out")"; then
         echo -e "${R}[FAIL] --bundle: $(dirname -- "$out") can be written by other users - choose another place${Z}" >&2; return 1
     fi
@@ -7328,6 +7352,31 @@ make_bundle() {
     n=$(grep -c . "$list")
     echo -e "[*] Packing ${n} file(s) into ${out} (packs: $(ls "$cdir/packs" | grep -v '\.new\.\|\.old\.\|_yarax$' | tr '\n' ' '))..."
     rm -f "$out.tmp.$$"
+    if [ "$run" = true ]; then
+        local b nonport=""
+        for b in yara yarac bash grep busybox; do
+            [ -x "$SCRIPT_DIR/bin/$b" ] || continue
+            ldd "$SCRIPT_DIR/bin/$b" >/dev/null 2>&1 && nonport="$nonport $b"
+        done
+        [ -x "$SCRIPT_DIR/bin/yara" ] || nonport="$nonport (no bin/yara: the target needs its own YARA $("${YARA_CMD:-false}" --version 2>/dev/null))"
+        [ -n "$nonport" ] && echo -e "${Y}[WARN] Not portable:${nonport} - linked to this system's libraries, may not start on other/older systems. Rebuild with ./av.sh --setup (fully static) before making a .run${Z}"
+        # one executable file: a small sh stub + the same tar.gz appended
+        if ( cd "$st" && tar -czhf "$st/payload.tgz" -T "$list" ); then
+            local sha id
+            sha=$(sha256sum "$st/payload.tgz" 2>/dev/null | cut -c1-64)
+            id="${VERSION}-$(printf '%s' "${sha:-$(date +%s)}" | cut -c1-12)"
+            _bundle_stub | bb sed "s|@@ID@@|$id|; s|@@SHA@@|$sha|" > "$out.tmp.$$" \
+              && cat "$st/payload.tgz" >> "$out.tmp.$$" && chmod 755 "$out.tmp.$$" && mv -f "$out.tmp.$$" "$out" && {
+                rm -rf "$st"
+                echo -e "${G}[OK] One-file scanner: $out ($(du -h "$out" 2>/dev/null | cut -f1))${Z}"
+                echo -e "    Copy it anywhere and run: ./${out##*/} -d /path   (first run unpacks itself, later runs start at once)"
+                return 0
+            }
+        fi
+        rm -rf "$st" "$out.tmp.$$"
+        echo -e "${R}[FAIL] --bundle: building $out failed${Z}" >&2
+        return 1
+    fi
     if ( cd "$st" && tar -czhf "$out.tmp.$$" -T "$list" ) && mv -f "$out.tmp.$$" "$out"; then
         rm -rf "$st"
         echo -e "${G}[OK] Bundle: $out ($(du -h "$out" 2>/dev/null | cut -f1), sha256 $(sha256sum "$out" 2>/dev/null | cut -c1-64))${Z}"
@@ -7337,6 +7386,57 @@ make_bundle() {
     rm -rf "$st" "$out.tmp.$$"
     echo -e "${R}[FAIL] --bundle: tar failed${Z}" >&2
     return 1
+}
+
+# The start of a one-file (.run) build; the payload follows its last line.
+_bundle_stub() {
+    cat <<'ORPHUS_STUB_END'
+#!/bin/sh
+# Orphus AV Scanner - one-file build (made with: av.sh --bundle NAME.run).
+# Run it like av.sh itself:  ./orphus.run -d /home   ./orphus.run -u   ...
+# First run unpacks the scanner (av.sh, bin/, compiled signatures) into
+#   root:   /var/lib/orphus/<id>     others: ~/.cache/orphus/<id>
+# (ORPHUS_HOME=/dir to choose) and reuses it afterwards; -u updates the
+# signatures there. ORPHUS_RUN_INFO=1 prints where it lives and exits.
+ORPHUS_ID="@@ID@@"
+ORPHUS_SHA="@@SHA@@"
+set -u
+if [ -n "${ORPHUS_HOME:-}" ]; then base="$ORPHUS_HOME"
+elif [ "$(id -u)" = 0 ]; then base=/var/lib/orphus
+else base="${XDG_CACHE_HOME:-$HOME/.cache}/orphus"; fi
+dir="$base/$ORPHUS_ID"
+self="$0"; case "$self" in */*) ;; *) self=$(command -v -- "$self") ;; esac
+if [ ! -f "$dir/.ready" ]; then
+    umask 077
+    mkdir -p "$base" || { echo "[FAIL] cannot create $base" >&2; exit 2; }
+    # the place root unpacks into must not be changeable by other users
+    if [ -L "$base" ] || [ "$(stat -c %u "$base" 2>/dev/null)" != "$(id -u)" ] \
+       || [ -n "$(find "$base" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
+        echo "[FAIL] $base is a symlink, not ours or writable by others - set ORPHUS_HOME to a private dir" >&2; exit 2
+    fi
+    line=$(awk '/^__ORPHUS_PAYLOAD_BELOW__$/ { print NR + 1; exit }' "$self")
+    [ -n "$line" ] || { echo "[FAIL] $self: payload not found (file damaged?)" >&2; exit 2; }
+    tmp=$(mktemp -d "$base/.unpack.XXXXXX") || exit 2
+    if [ -n "$ORPHUS_SHA" ] && command -v sha256sum >/dev/null 2>&1; then
+        got=$(tail -n +"$line" "$self" | sha256sum | cut -c1-64)
+        if [ "$got" != "$ORPHUS_SHA" ]; then
+            rm -rf "$tmp"; echo "[FAIL] $self: checksum mismatch (damaged or modified download)" >&2; exit 2
+        fi
+    fi
+    if ! tail -n +"$line" "$self" | tar -xzof - -C "$tmp"; then
+        rm -rf "$tmp"; echo "[FAIL] $self: unpacking failed" >&2; exit 2
+    fi
+    rm -rf "$dir"; mv "$tmp/orphus" "$dir" && rm -rf "$tmp" && : > "$dir/.ready" || { echo "[FAIL] cannot place $dir" >&2; exit 2; }
+    echo "[*] Orphus unpacked to $dir" >&2
+fi
+if [ "${ORPHUS_RUN_INFO:-}" = 1 ]; then echo "$dir"; cat "$dir/BUNDLE.txt" 2>/dev/null; exit 0; fi
+# bin/bash from --setup is static: works where there is no bash at all
+if [ -x "$dir/bin/bash" ] && "$dir/bin/bash" -c : 2>/dev/null; then exec "$dir/bin/bash" "$dir/av.sh" "$@"; fi
+command -v bash >/dev/null 2>&1 || { echo "[FAIL] bash not found (and no working bundled bin/bash)" >&2; exit 2; }
+exec bash "$dir/av.sh" "$@"
+exit 2
+__ORPHUS_PAYLOAD_BELOW__
+ORPHUS_STUB_END
 }
 
 main() {
@@ -7718,7 +7818,9 @@ T_HEUR_MS=0
 T_PE_MS=0
 T_CHECK_MS=0
 _now_ms() {
-    date +%s%3N 2>/dev/null || echo $(( $(date +%s) * 1000 ))
+    local _ms; _ms=$(date +%s%3N 2>/dev/null)
+    # busybox date prints "...%3N" literally (rc 0): seconds * 1000 then
+    case "$_ms" in ''|*[!0-9]*) echo $(( $(date +%s) * 1000 )) ;; *) echo "$_ms" ;; esac
 }
 
 # FIX (real bug found — not just in the new vendor-obfuscation feature,
