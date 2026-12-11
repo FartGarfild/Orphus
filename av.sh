@@ -38,6 +38,14 @@
 #                          like an AppImage: ./orphus.run -d /path works by
 #                          itself (unpacks once to /var/lib/orphus/, or
 #                          ~/.cache/orphus/ for non-root; ORPHUS_HOME=dir).
+#   --bundle-kind KIND      For a .run: how the payload is packed.
+#                            auto  squashfs if mksquashfs is here, else tgz
+#                            sqfs  squashfs: root runs it mounted read-only,
+#                                  nothing unpacked (LiveCD, SystemRescue);
+#                                  fails if mksquashfs is missing
+#                            tgz   self-unpacking tar.gz: needs only sh, tar
+#                                  and gzip, works without root (AI agents,
+#                                  sandboxes); unpacks once, -u works there
 #   --bundle-sources        With --bundle: also the signature SOURCES, so the
 #                          next -u there only fetches what changed (bigger).
 #   -r, --max-ram MB        Max RAM limit in megabytes (default: 500). Enforced:
@@ -696,6 +704,7 @@ EXCLUDE_PATHS=()        # -X/--exclude PATH (repeatable): extra paths/dirs
 DO_UPDATE=false
 BUNDLE_OUT=""           # --bundle FILE: ready-to-run archive (see make_bundle)
 BUNDLE_SOURCES=false    # --bundle-sources: also the signature sources
+BUNDLE_KIND=auto        # --bundle-kind auto|sqfs|tgz (only for a .run)
 USE_RAM=true
 ARCHIVE_USE_RAM=true   # captured separately from USE_RAM — see comment
                         # where it's set, in init_workers()
@@ -2040,13 +2049,19 @@ parse_args() {
             --archive-max-mb|--archive-ram-max-mb|--archive-max-extract-mb|--archive-max-depth|--archive-max-files|\
             --yara-timeout|--yara-rules|--sandbox-mode|--offline-root|--audit-since|--long-time-threshold|\
             -b|--busybox|--busybox-url|--yara-url|--mb-key|--quarantine-dir|--quarantine-perm|--incremental-cache|\
-            --watch-interval|--max-hex-patterns|--batch-size|--heur-batch-size|--pe-batch-size|--yara-engine|--yara-mode|--yara-threads|--packs|--bundle)
+            --watch-interval|--max-hex-patterns|--batch-size|--heur-batch-size|--pe-batch-size|--yara-engine|--yara-mode|--yara-threads|--packs|--bundle|--bundle-kind)
                 [ $# -ge 2 ] || { echo "[FAIL] $1 needs a value" >&2; exit 1; } ;;
         esac
         case "$1" in
             -u|--update)     DO_UPDATE=true; shift ;;
             --bundle)        BUNDLE_OUT="$2"; shift 2 ;;
             --bundle-sources) BUNDLE_SOURCES=true; shift ;;
+            --bundle-kind)
+                case "${2:-}" in
+                    auto|sqfs|tgz) BUNDLE_KIND="$2" ;;
+                    *) echo "[FAIL] --bundle-kind requires auto, sqfs or tgz (got: '${2:-<missing>}')" >&2; exit 1 ;;
+                esac
+                shift 2 ;;
             -r|--max-ram)    MAX_RAM_MB="$2"; shift 2 ;;
             -j|--workers)    WORKERS="$2"; WORKERS_EXPLICIT=1; shift 2 ;;
             -d|--dir)        ROOT_DIR="$2"; ROOT_DIR_EXPLICIT=1; shift 2 ;;
@@ -7309,6 +7324,12 @@ make_bundle() {
     fi
     local run=false
     case "$out" in *.run) run=true ;; *.tar.gz|*.tgz) ;; *) out="$out.tar.gz" ;; esac
+    if [ "$BUNDLE_KIND" != auto ] && [ "$run" != true ]; then
+        echo -e "${R}[FAIL] --bundle-kind is for a one-file build: name the output *.run${Z}" >&2; return 1
+    fi
+    if [ "$BUNDLE_KIND" = sqfs ] && ! command -v mksquashfs >/dev/null 2>&1; then
+        echo -e "${R}[FAIL] --bundle-kind sqfs: mksquashfs not found - install squashfs-tools (apt install squashfs-tools / dnf install squashfs-tools)${Z}" >&2; return 1
+    fi
     if [ -L "$out" ] || [ -d "$out" ]; then
         echo -e "${R}[FAIL] --bundle: $out is a symlink or a directory${Z}" >&2; return 1
     fi
@@ -7374,7 +7395,7 @@ make_bundle() {
         # tar.gz that is unpacked once.
         local kind=tgz pay="$st/payload.tgz" sha id off stubf="$st/stub"
         if ( cd "$st" && tar -czhf "$st/payload.tgz" -T "$list" ); then
-            if command -v mksquashfs >/dev/null 2>&1 && mkdir "$st/tree" && tar -xzf "$st/payload.tgz" -C "$st/tree"; then
+            if [ "$BUNDLE_KIND" != tgz ] && command -v mksquashfs >/dev/null 2>&1 && mkdir "$st/tree" && tar -xzf "$st/payload.tgz" -C "$st/tree"; then
                 # unpacked dirs are "now": make .compiled the newest so the
                 # read-only copy never looks like it needs a recompile
                 touch "$st/tree/orphus/signatures/.cache/.compiled" 2>/dev/null
@@ -7383,6 +7404,9 @@ make_bundle() {
                     kind=sqfs; pay="$st/payload.sqfs"
                 fi
                 rm -rf "$st/tree"
+            fi
+            if [ "$BUNDLE_KIND" = sqfs ] && [ "$kind" != sqfs ]; then
+                rm -rf "$st"; echo -e "${R}[FAIL] --bundle-kind sqfs: building the squashfs image failed${Z}" >&2; return 1
             fi
             sha=$(sha256sum "$pay" 2>/dev/null | cut -c1-64)
             id="${VERSION}-$(printf '%s' "${sha:-$(date +%s)}" | cut -c1-12)"
@@ -7393,7 +7417,7 @@ make_bundle() {
             { cat "$stubf"; printf '#%.0s' $(seq 1 $(( off - $(wc -c < "$stubf") - 1 ))); printf '\n'; } > "$out.tmp.$$"
             if [ "$(wc -c < "$out.tmp.$$")" = "$off" ] && cat "$pay" >> "$out.tmp.$$" && chmod 755 "$out.tmp.$$" && mv -f "$out.tmp.$$" "$out"; then
                 rm -rf "$st"
-                echo -e "${G}[OK] One-file scanner: $out ($(du -h "$out" 2>/dev/null | cut -f1), $([ $kind = sqfs ] && echo 'squashfs: runs mounted, nothing unpacked' || echo 'tar.gz: unpacks once (install squashfs-tools here for the no-unpack kind)'))${Z}"
+                echo -e "${G}[OK] One-file scanner: $out ($(du -h "$out" 2>/dev/null | cut -f1), $([ $kind = sqfs ] && echo 'squashfs: runs mounted, nothing unpacked' || { [ "$BUNDLE_KIND" = tgz ] && echo 'tar.gz: unpacks once, no root needed'; } || echo 'tar.gz: unpacks once (install squashfs-tools here for the no-unpack kind, or pick one with --bundle-kind)'))${Z}"
                 echo -e "    Copy it anywhere and run: ./${out##*/} -d /path"
                 return 0
             fi
