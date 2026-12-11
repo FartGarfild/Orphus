@@ -46,6 +46,8 @@
 #                            tgz   self-unpacking tar.gz: needs only sh, tar
 #                                  and gzip, works without root (AI agents,
 #                                  sandboxes); unpacks once, -u works there
+#                          A .run unpacks next to itself (orphus.run ->
+#                          orphus.d/), or: ./orphus.run --extract-to DIR ...
 #   --bundle-sources        With --bundle: also the signature SOURCES, so the
 #                          next -u there only fetches what changed (bigger).
 #   -r, --max-ram MB        Max RAM limit in megabytes (default: 500). Enforced:
@@ -7418,7 +7420,7 @@ make_bundle() {
             if [ "$(wc -c < "$out.tmp.$$")" = "$off" ] && cat "$pay" >> "$out.tmp.$$" && chmod 755 "$out.tmp.$$" && mv -f "$out.tmp.$$" "$out"; then
                 rm -rf "$st"
                 echo -e "${G}[OK] One-file scanner: $out ($(du -h "$out" 2>/dev/null | cut -f1), $([ $kind = sqfs ] && echo 'squashfs: runs mounted, nothing unpacked' || { [ "$BUNDLE_KIND" = tgz ] && echo 'tar.gz: unpacks once, no root needed'; } || echo 'tar.gz: unpacks once (install squashfs-tools here for the no-unpack kind, or pick one with --bundle-kind)'))${Z}"
-                echo -e "    Copy it anywhere and run: ./${out##*/} -d /path"
+                echo -e "    Copy it anywhere and run: ./${out##*/} -d /path   (if it unpacks: next to itself, or --extract-to DIR)"
                 return 0
             fi
         fi
@@ -7445,8 +7447,10 @@ _bundle_stub() {
 # Run it like av.sh itself:  ./orphus.run -d /home    ./orphus.run --help
 # squashfs payload (root): mounted read-only straight from this file - no
 #   unpacking, no space used; unmounted when the scan ends.
-# otherwise / ORPHUS_EXTRACT=1: unpacked once into /var/lib/orphus/<id>
-#   (root) or ~/.cache/orphus/<id> (ORPHUS_HOME=dir) and reused; -u works there.
+# otherwise / ORPHUS_EXTRACT=1: unpacked once NEXT TO THIS FILE
+#   (orphus.run -> orphus.d/<id>/) and reused; -u works there. Elsewhere:
+#   --extract-to DIR (first argument or anywhere) or ORPHUS_HOME=DIR. If the
+#   file's own dir is not writable: /var/lib/orphus (root), ~/.cache/orphus.
 # ORPHUS_RUN_INFO=1 prints what is inside and exits.
 ORPHUS_ID="@@ID@@"
 ORPHUS_SHA="@@SHA@@"
@@ -7454,9 +7458,22 @@ ORPHUS_KIND="@@KIND@@"
 ORPHUS_OFFSET=@@OFFSET@@
 set -u
 self="$0"; case "$self" in */*) ;; *) self=$(command -v -- "$self") ;; esac
-if [ -n "${ORPHUS_HOME:-}" ]; then base="$ORPHUS_HOME"
-elif [ "$(id -u)" = 0 ]; then base=/var/lib/orphus
-else base="${XDG_CACHE_HOME:-$HOME/.cache}/orphus"; fi
+# --extract-to DIR is ours: taken out, everything else goes to av.sh as is
+base="${ORPHUS_HOME:-}"; n=$#; i=0
+while [ "$i" -lt "$n" ]; do
+    a="$1"; shift; i=$((i + 1))
+    if [ "$a" = --extract-to ]; then
+        [ "$i" -lt "$n" ] || { echo "[FAIL] --extract-to needs a directory" >&2; exit 2; }
+        base="$1"; shift; i=$((i + 1))
+    else set -- "$@" "$a"; fi
+done
+if [ -z "$base" ]; then
+    sd=$(cd -P -- "$(dirname -- "$self")" 2>/dev/null && pwd -P)
+    sn=$(basename -- "$self"); sn="${sn%.run}"
+    if [ -n "$sd" ] && [ -w "$sd" ]; then base="$sd/$sn.d"
+    elif [ "$(id -u)" = 0 ]; then base=/var/lib/orphus
+    else base="${XDG_CACHE_HOME:-$HOME/.cache}/orphus"; fi
+fi
 fail() { echo "[FAIL] $*" >&2; exit 2; }
 private_base() {
     mkdir -p "$base" 2>/dev/null || return 1
@@ -7500,7 +7517,7 @@ fi
 # unpack once, reuse afterwards
 dir="$base/$ORPHUS_ID"
 if [ ! -f "$dir/.ready" ]; then
-    private_base || fail "$base is a symlink, not ours or writable by others - set ORPHUS_HOME to a private dir"
+    private_base || fail "$base is a symlink, not ours or writable by others - choose another place: --extract-to DIR"
     verify
     tmp=$(mktemp -d "$base/.unpack.XXXXXX") || exit 2
     if [ "$ORPHUS_KIND" = sqfs ]; then
