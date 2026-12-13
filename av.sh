@@ -6791,6 +6791,7 @@ show_progress() {
                 local yd=0 yl=0 yeta=0
                 read -r yd 2>/dev/null < "$WORK_DIR/reports/.yq/.done_count"; yd=${yd:-0}
                 yl=$(cat "$WORK_DIR/reports/.yq"/*.lst 2>/dev/null | tr -cd '\0' | wc -c); yl=${yl:-0}
+                local _yp=0; read -r _yp 2>/dev/null < "$WORK_DIR/reports/.yq/.pending"; yl=$(( yl + ${_yp:-0} ))
                 active_pids+=("$YARA_CONSUMER_PID"); ylab="  YARA: ${yd} done, ${yl} waiting"
                 if [ "$yl" -gt 0 ] && [ "$yd" -gt 0 ] && [ "$elapsed_s" -gt 0 ]; then
                     local yr_=$(( yl * elapsed_s / yd ))
@@ -10891,26 +10892,54 @@ _yq_workers_running() {
     return 1
 }
 run_yara_consumer() {
-    local q="$REPORT_DIR/.yq" f p maxb batch=() finishing=false
+    local q="$REPORT_DIR/.yq" f p maxb pend=() finishing=false load_ms=0 wait_ms=0 last_ms now n
     maxb=$(( BATCH_SIZE * ${YARA_THREADS:-1} ))
     [ "$maxb" -lt "$BATCH_SIZE" ] && maxb=$BATCH_SIZE
-    log "YARA consumer: 1 process x ${YARA_THREADS:-1} thread(s), up to $maxb files per call"
+    # Every yara call loads the whole ruleset first. Small sets load in
+    # ~0.1 s, a full one ('all', ~900 MB) in ~8-10 s - and handing it 100
+    # files per call then meant 10 files a second, nearly all of it loading.
+    # So measure one load, and for a slow one collect bigger batches: call
+    # when maxb files are waiting, or the oldest waited 5 loads (>= 10 s),
+    # or the workers are done.
+    case "$YARA_TARGET" in *.yarc)
+        now=$(_now_ms)
+        $YARA_CMD -d filename= -d filepath= -d extension= -C "$YARA_TARGET" /dev/null >/dev/null 2>&1
+        load_ms=$(( $(_now_ms) - now ))
+        [ -n "${ORPHUS_YQ_LOAD_MS:-}" ] && load_ms=$ORPHUS_YQ_LOAD_MS   # tests
+        if [ "$load_ms" -ge 1000 ]; then
+            [ "$maxb" -lt 3000 ] && maxb=3000
+            wait_ms=$(( load_ms * 5 )); [ "$wait_ms" -lt 10000 ] && wait_ms=10000
+        fi ;;
+    esac
+    log "YARA consumer: 1 process x ${YARA_THREADS:-1} thread(s), up to $maxb files per call (ruleset load ${load_ms} ms${wait_ms:+, collects up to $(( wait_ms / 1000 )) s})"
+    last_ms=$(_now_ms)
     while :; do
-        batch=()
         for f in "$q"/*.lst; do
+            [ "${#pend[@]}" -ge "$maxb" ] && break
             [ -f "$f" ] || continue
-            while IFS= read -r -d '' p; do batch+=("$p"); done < "$f"
+            while IFS= read -r -d '' p; do pend+=("$p"); done < "$f"
             rm -f "$f"
-            [ "${#batch[@]}" -ge "$maxb" ] && break
         done
-        if [ "${#batch[@]}" -gt 0 ]; then
-            _timed_yara_batch "${batch[@]}"
-            YQ_DONE=$(( ${YQ_DONE:-0} + ${#batch[@]} ))
-            echo "$YQ_DONE" > "$q/.done_count.tmp" 2>/dev/null && mv -f "$q/.done_count.tmp" "$q/.done_count" 2>/dev/null
-            progress "yara"
-            continue
+        n=${#pend[@]}
+        # held here, not in a .lst any more: still "waiting" for the progress line
+        echo "$n" > "$q/.pending" 2>/dev/null
+        if [ "$n" -gt 0 ]; then
+            now=$(_now_ms)
+            if [ "$n" -ge "$maxb" ] || [ "$wait_ms" -eq 0 ] || [ "$finishing" = true ] \
+               || [ $(( now - last_ms )) -ge "$wait_ms" ] || ! _yq_workers_running; then
+                [ "$n" -gt "$maxb" ] && n=$maxb
+                _timed_yara_batch "${pend[@]:0:$n}"
+                pend=("${pend[@]:$n}")
+                last_ms=$(_now_ms)
+                YQ_DONE=$(( ${YQ_DONE:-0} + n ))
+                echo "$YQ_DONE" > "$q/.done_count.tmp" 2>/dev/null && mv -f "$q/.done_count.tmp" "$q/.done_count" 2>/dev/null
+                progress "yara"
+                continue
+            fi
+        else
+            last_ms=$(_now_ms)
         fi
-        [ "$finishing" = true ] && break
+        [ "$finishing" = true ] && [ "${#pend[@]}" -eq 0 ] && break
         # the last lists are written before a worker's .done / exit, so one
         # more pass after "all finished" catches everything
         _yq_workers_running || { finishing=true; continue; }
