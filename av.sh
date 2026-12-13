@@ -6751,6 +6751,10 @@ _ram_kill_biggest_yara() {
 show_progress() {
     local prev=0 prev_ms="$START_MS"
     local over_ticks=0 gate_file="$WORK_DIR/reports/.ram_high" ev_file="$WORK_DIR/reports/.ram_events"
+    # YARA speed over a sliding ~20 s window (not the average since start:
+    # its slow start - loading the rules, waiting for the first files -
+    # would keep the ETA too high for the whole scan)
+    local ysnap_d=0 ysnap_ms="$START_MS" yrate=0 yrun=0
     tput civis 2>/dev/null || true
     printf '\n\n\n\n\n'
     while true; do
@@ -6792,9 +6796,21 @@ show_progress() {
                 read -r yd 2>/dev/null < "$WORK_DIR/reports/.yq/.done_count"; yd=${yd:-0}
                 yl=$(cat "$WORK_DIR/reports/.yq"/*.lst 2>/dev/null | tr -cd '\0' | wc -c); yl=${yl:-0}
                 local _yp=0; read -r _yp 2>/dev/null < "$WORK_DIR/reports/.yq/.pending"; yl=$(( yl + ${_yp:-0} ))
-                active_pids+=("$YARA_CONSUMER_PID"); ylab="  YARA: ${yd} done, ${yl} waiting"
+                active_pids+=("$YARA_CONSUMER_PID")
+                if [ $(( now - ysnap_ms )) -ge 20000 ]; then
+                    yrate=$(( (yd - ysnap_d) * 1000 / (now - ysnap_ms) )); ysnap_d=$yd; ysnap_ms=$now
+                fi
+                # is a yara process working right now, or is the consumer
+                # collecting files / waiting for the workers?
+                yrun=$(_yara_rss_stats "$YARA_CONSUMER_PID"); yrun=${yrun%% *}
+                local ystate="idle"
+                if [ "${yrun:-0}" -gt 0 ] 2>/dev/null; then ystate="scanning x${YARA_THREADS:-1}"
+                elif [ "$yl" -gt 0 ]; then ystate="collecting"; fi
+                ylab="  YARA: ${ystate}, ${yd} done, ${yl} waiting"
                 if [ "$yl" -gt 0 ] && [ "$yd" -gt 0 ] && [ "$elapsed_s" -gt 0 ]; then
-                    local yr_=$(( yl * elapsed_s / yd ))
+                    local yr_
+                    if [ "$yrate" -gt 0 ]; then yr_=$(( yl / yrate ))
+                    else yr_=$(( yl * elapsed_s / yd )); fi
                     # the slower of the two decides when the scan ends
                     case "$eta" in --:--) yeta=0 ;; *) yeta=$(( 10#${eta%%:*} * 60 + 10#${eta##*:} )) ;; esac
                     [ "$yr_" -gt "$yeta" ] && eta=$(printf '%02d:%02d' $(( yr_/60 )) $(( yr_%60 )))
@@ -6917,7 +6933,10 @@ show_progress() {
         printf '\033[5A'
         printf '\033[K'"${B}Time     :${Z} %-8s ${C}Workers : %d/%d%s${Z}\n" "$efmt" "$active" "$WORKERS" "$ylab"
         printf '\033[K'"${B}Files    :${Z} %-8d ${tc}${B}Threats : %d${Z}%s\n" "$tf" "$tt" "$([ "$tpm" -gt 0 ] && printf '   Perms : %d' "$tpm"; [ "$tsu" -gt 0 ] && printf '   SUID : %d' "$tsu")"
-        printf '\033[K'"${B}Speed    :${Z} %-8s ${C}RAM     : %s / %s MB (%d%%)${Z}\n" "${fps} f/s" "${mem_mb:-0}" "$MAX_RAM_MB" "$ram_pct"
+        # once hashing is done, YARA is what is still moving: show its speed
+        local spd="${fps} f/s"
+        [ "$active" -eq 0 ] && [ -n "${YARA_CONSUMER_PID:-}" ] && kill -0 "$YARA_CONSUMER_PID" 2>/dev/null && { local _yr=$yrate; [ "$_yr" -eq 0 ] && [ "$elapsed_s" -gt 0 ] && _yr=$(( ${yd:-0} / elapsed_s )); spd="${_yr} f/s (YARA)"; }
+        printf '\033[K'"${B}Speed    :${Z} %-8s ${C}RAM     : %s / %s MB (%d%%)${Z}\n" "$spd" "${mem_mb:-0}" "$MAX_RAM_MB" "$ram_pct"
         printf '\033[K'"${B}Avg Speed:${Z} %-8s ${C}CPU Load: %s${Z}\n" "${avg} f/s" "${cpu_load:-0.00}"
         printf '\033[K'"${B}ETA      :${Z} %s\n" "$eta"
         sleep 1
