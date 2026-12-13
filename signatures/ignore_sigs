@@ -95,3 +95,6 @@ name=Win\.Malware\.Agent-7761848-0[|]
 # snap lxd): the conversion loses a condition of theirs. Suppressed by name
 # until the converter handles them; reported on clean systems only.
 rule=s_(Win_Trojan_Fakesec_[0-9]+|Win_Trojan_GenericFF_8|Legacy_Trojan_Agent_1388599|Xls_Macro_SYLKAgent_7374702_0)_l[0-9a-f]{8}[|]
+# apt package indexes (incl. Ubuntu Pro / ESM): huge text lists of package
+# descriptions that "capability" YARA rules (network_dns, ...) match; root-only dirs
+rule=[A-Za-z0-9_]+[|]/var/lib/(apt/lists|ubuntu-advantage/apt-esm/var/lib/apt/lists)/
