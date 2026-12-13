@@ -98,3 +98,5 @@ rule=s_(Win_Trojan_Fakesec_[0-9]+|Win_Trojan_GenericFF_8|Legacy_Trojan_Agent_138
 # apt package indexes (incl. Ubuntu Pro / ESM): huge text lists of package
 # descriptions that "capability" YARA rules (network_dns, ...) match; root-only dirs
 rule=[A-Za-z0-9_]+[|]/var/lib/(apt/lists|ubuntu-advantage/apt-esm/var/lib/apt/lists)/
+# Ubuntu Pro / ESM apt package index (separate rule for the ESM path)
+rule=[A-Za-z0-9_]+[|]/var/lib/ubuntu-advantage/apt-esm/var/lib/apt/lists/
