@@ -3442,9 +3442,15 @@ _yara_build_fast() {
                         next
                     }
                     { print }
-                    END { flush("x"); flush("pe"); flush("elf"); print "// packed " packed > "/dev/stderr" }
+                    END { flush("x"); flush("pe"); flush("elf"); print "// packed " (packed + 0) > "/dev/stderr" }
                 ' "$f" > "$m" 2>"$m.cnt" || { rm -f "$m" "$m.cnt" "$m.src"; return 0; }
-                nm=$(( nm + $(bb sed -n 's|^// packed ||p' "$m.cnt" 2>/dev/null || echo 0) )); rm -f "$m.cnt"
+                local pc; pc=$(bb sed -n 's|^// packed ||p' "$m.cnt" 2>/dev/null); rm -f "$m.cnt"
+                case "$pc" in ''|*[!0-9]*) pc=0 ;; esac
+                if [ "$pc" -eq 0 ]; then
+                    # nothing to pack in this file (e.g. only anchored rules): scan it as it is
+                    rm -f "$m" "$m.src"; fast+=("$a"); continue
+                fi
+                nm=$(( nm + pc ))
                 if ! _yara_pack_verify "$f" "$m" "$m.src"; then
                     echo -e "${Y}  [*] ClamAV->YARA: packed copy of ${f##*/} does not match the original 1:1 -> plain ruleset (same results, slower)${Z}"
                     rm -f "$m" "$m.src"; return 0
@@ -4162,6 +4168,24 @@ EOF
     # path, jump distances stay EXACT — YARA is built to handle this at
     # scale, so there is no need to loosen them to "any distance".
     local ndb2yara_fn='
+        # ClamAV offset of a (sub)signature -> YARA condition for string sid.
+        # "" = anywhere in the file, "X" = cannot be expressed (the caller
+        # drops the signature: searching the whole file instead turned short
+        # entry-point patterns like "83ec34" into hits on any clean program).
+        function clam_off(off, sid, tt,    m, sg, rest) {
+            if (off == "" || off == "*") return ""
+            if (off ~ /^[0-9]+$/) return sid " at " off
+            if (off ~ /^[0-9]+,[0-9]+$/) { split(off, m, ","); return sid " in (" m[1] ".." (m[1] + m[2]) ")" }
+            if (off ~ /^EOF-[0-9]+$/) return sid " at filesize - " substr(off, 5)
+            if (off ~ /^EOF-[0-9]+,[0-9]+$/) { split(substr(off, 5), m, ","); return sid " in (filesize - " m[1] "..filesize - " m[1] " + " m[2] ")" }
+            # entry point: PE only (pe module, imported by the pe/pua files)
+            if (tt == "1" && off ~ /^EP[+-][0-9]+(,[0-9]+)?$/) {
+                sg = substr(off, 3, 1); rest = substr(off, 4)
+                if (rest ~ /,/) { split(rest, m, ","); return sid " in (pe.entry_point " sg " " m[1] "..pe.entry_point " sg " " m[1] " + " m[2] ")" }
+                return sid " at pe.entry_point " sg " " rest
+            }
+            return "X"
+        }
         function clam_grp(t) {
             if (t == "" || t == "0") return "any"
             if (t == "3" || t == "7") return "script"
@@ -4366,11 +4390,16 @@ EOF
                 if (n < 4) next
                 yhex = ndb2yara(a[4])
                 if (yhex == "" || length(yhex) < 8) next
+                # the offset field (n, EP+n, EOF-n, *) is part of the
+                # signature: kept as a YARA condition, or the signature is
+                # left out when YARA cannot say it
+                oc = clam_off(a[3], "$a", a[2])
+                if (oc == "X") { print "OFFDROP\t1"; next }
                 # ClamAV TargetType: 1 = PE, 6 = ELF — the engine only applies
                 # such a signature to files of that type; so do we
-                cond = "$a"
-                if (a[2] == "1") cond = "uint16(0) == 0x5A4D and $a"
-                else if (a[2] == "6") cond = "uint32(0) == 0x464c457f and $a"
+                cond = (oc == "" ? "$a" : oc)
+                if (a[2] == "1") cond = "uint16(0) == 0x5A4D and " cond
+                else if (a[2] == "6") cond = "uint32(0) == 0x464c457f and " cond
                 rname = rule_id(a[1], "n")
                 print "YARARULE_" (a[1] ~ /^PUA\./ ? "pua" : clam_grp(a[2])) "\trule " rname " { strings: $a = { " yhex " } condition: " cond " }"
             }
@@ -4411,7 +4440,7 @@ EOF
                         # a reference to a subsignature that does not exist
                         # would make yarac reject the rule
                         if (numstr + 0 > maxidx) return ""
-                        out2 = out2 "$s" numstr
+                        out2 = out2 ((numstr in anc) ? "(" anc[numstr] ")" : "$s" numstr)
                     } else if (ch == "&") { out2 = out2 " and "; j++ }
                     else if (ch == "|") { out2 = out2 " or "; j++ }
                     else if (ch == "(" || ch == ")" || ch == " ") { out2 = out2 ch; j++ }
@@ -4429,11 +4458,36 @@ EOF
                 if (n < 4) next
                 ok = 1
                 strs = ""
+                split("", anc)
+                tt = ""
+                if (match(a[2], /Target:[0-9]+/)) tt = substr(a[2], RSTART + 7, RLENGTH - 7)
+                # the target block: what YARA can check is kept, a rule that
+                # depends on anything else (IconGroup, Container, ...) is
+                # left out instead of being made broader than it is
+                attr = ""
+                nt = split(a[2], tb, ",")
+                for (i = 1; i <= nt; i++) {
+                    kv = tb[i]; key = kv; sub(/:.*/, "", key); val = kv; sub(/^[^:]*:/, "", val)
+                    if (key == "Engine" || key == "Target" || kv == "") continue
+                    lo = val; hi = val
+                    if (val ~ /^[0-9]+-[0-9]+$/) { lo = val; sub(/-.*/, "", lo); hi = val; sub(/^[0-9]+-/, "", hi) }
+                    else if (val !~ /^[0-9]+$/) { ok = 0; break }
+                    if (key == "FileSize") attr = attr " and filesize >= " lo " and filesize <= " hi
+                    else if (key == "NumberOfSections" && tt == "1") attr = attr " and pe.number_of_sections >= " lo " and pe.number_of_sections <= " hi
+                    else if (key == "EntryPoint" && tt == "1") attr = attr " and pe.entry_point >= " lo " and pe.entry_point <= " hi
+                    else { ok = 0; break }
+                }
+                if (!ok) { print "ATTRDROP\t1"; next }
                 for (i = 4; i <= n; i++) {
                     sh = a[i]
-                    # optional "offset:" prefix (n, EP+n, EOF-n, *, ...): we
-                    # search the whole file, so the anchor is dropped
-                    if (sh ~ /^[^:\/()]*:/) sub(/^[^:\/()]*:/, "", sh)
+                    # optional "offset:" prefix (n, EP+n, EOF-n, *): a
+                    # condition on where the string is (see clam_off)
+                    if (sh ~ /^[^:\/()]*:/) {
+                        off = sh; sub(/:.*/, "", off); sub(/^[^:\/()]*:/, "", sh)
+                        oc = clam_off(off, "$s" (i - 4), tt)
+                        if (oc == "X") { ok = 0; break }
+                        if (oc != "") anc[i - 4] = oc
+                    }
                     # PCRE subsignatures ("trigger/regex/flags"), "::" match
                     # modifiers and macros have no hex-string equivalent
                     if (sh ~ /\// || sh ~ /::/ || sh ~ /\$/) { ok = 0; break }
@@ -4441,11 +4495,10 @@ EOF
                     if (yhex == "" || length(yhex) < 8) { ok = 0; break }
                     strs = strs "$s" (i - 4) " = { " yhex " } "
                 }
-                if (!ok) next
+                if (!ok) { print "OFFDROP\t1"; next }
                 cond = translate_condition(a[3], n - 4)
                 if (cond == "") next
-                tt = ""
-                if (match(a[2], /Target:[0-9]+/)) tt = substr(a[2], RSTART + 7, RLENGTH - 7)
+                if (attr != "") cond = "(" cond ")" attr
                 if (tt == "1") cond = "uint16(0) == 0x5A4D and (" cond ")"
                 else if (tt == "6") cond = "uint32(0) == 0x464c457f and (" cond ")"
                 rname = rule_id(a[1], "l")
@@ -4570,11 +4623,19 @@ EOF
             $1 ~ /^YARARULE_/ {
                 if (seenrule[$0]++) next          # the same signature in two database files
                 g = substr($1, 10)
-                if (index(groups, " " g " ")) { print $2 >> (out "/yara/generated_ndb_ldb." g ".yar"); gn[g]++ } else gs[g]++
+                if (index(groups, " " g " ")) {
+                    gf = out "/yara/generated_ndb_ldb." g ".yar"
+                    # entry point / section count checks need the pe module
+                    if ((g == "pe" || g == "pua") && !(gf in imp)) { imp[gf] = 1; print "import \"pe\"" >> gf }
+                    print $2 >> gf; gn[g]++
+                } else gs[g]++
             }
+            $1 == "OFFDROP"  { offd++ }
+            $1 == "ATTRDROP" { attd++ }
             $1 == "SECTMD5"  { print $2 "\t" $3 "\t" $4 >> (out "/mdb.tsv") }
             END {
                 if (igd) printf "  [*] Ignore lists: %d more hash signature(s) left out (custom / maldet files)\n", igd
+                if (offd + attd) printf "  [*] ClamAV->YARA: %d signature(s) left out - they depend on what YARA cannot check (%d: a section/other offset, %d: icon/container conditions); kept loose they matched clean files\n", offd + attd, offd, attd
                 for (g in gn) printf "  [*] ClamAV->YARA group %-6s %8d rule(s) kept\n", g, gn[g]
                 for (g in gs) printf "  [*] ClamAV->YARA group %-6s %8d rule(s) left out of this pack\n", g, gs[g]
             }
@@ -6356,6 +6417,25 @@ collect_files() {
     # usually WORK_DIR/sigs (already covered), but --sig-in-ram can place
     # it at its own /dev/shm/av_sigs_NNNNN path outside WORK_DIR entirely.
     local self_paths=("$SCRIPT_DIR" "$SIGNATURES" "$WORK_DIR" "$SIG_DIR")
+    # Other copies of this scanner: running from a one-file .run (mounted
+    # at /run/orphus.*) the install it was built from, unpacked copies and
+    # older .run versions are not "us" by path, but their signature files
+    # match every rule. Only places owned by the scanning user and closed
+    # to others count: a look-alike dir made by someone else is scanned.
+    local _od _cand=() _me2; _me2=$(id -u)
+    for _od in "${ORPHUS_RUN_BASE:-}" /var/lib/orphus "${HOME:-/nonexistent}/.cache/orphus" \
+               "$PWD" "$PWD"/* "${ORPHUS_RUN_DIR:-/nonexistent}" "${ORPHUS_RUN_DIR:-/nonexistent}"/* \
+               /root/* /opt/* /usr/local/* /var/lib/orphus/* "${HOME:-/nonexistent}/.cache/orphus"/*; do
+        [ -n "$_od" ] && [ -d "$_od" ] && [ ! -L "$_od" ] || continue
+        case "$_od" in /var/lib/orphus|"${HOME:-/nonexistent}/.cache/orphus"|"${ORPHUS_RUN_BASE:-/nonexistent}") ;;
+            *) [ -f "$_od/signatures/.cache/.compiled" ] && { [ -f "$_od/av.sh" ] || [ -f "$_od/BUNDLE.txt" ]; } || \
+               [ -f "$_od/.cache/.compiled" ] || continue ;;
+        esac
+        [ "$(stat -c %u "$_od" 2>/dev/null)" = "$_me2" ] || continue
+        [ -n "$(find "$_od" -maxdepth 0 -perm /022 2>/dev/null)" ] && continue
+        _cand+=("$_od")
+    done
+    [ ${#_cand[@]} -gt 0 ] && self_paths+=("${_cand[@]}")
     [ "$QUARANTINE_ENABLED" = true ] && self_paths+=("$QUARANTINE_DIR")
     local p
     # Report files and their -SUID/.slow siblings (they quote matched
@@ -7441,6 +7521,21 @@ make_bundle() {
     n=$(grep -c . "$list")
     echo -e "[*] Packing ${n} file(s) into ${out} (packs: $(ls "$cdir/packs" | grep -v '\.new\.\|\.old\.\|_yarax$' | tr '\n' ' '))..."
     rm -f "$out.tmp.$$"
+    # the packs must load in the yara that goes into the bundle (a pack
+    # compiled by another YARA version is not readable by it)
+    local _yb="${YARA_CMD:-}" _pk
+    [ -x "$SCRIPT_DIR/bin/yara" ] && _yb="$SCRIPT_DIR/bin/yara"
+    if [ -n "$_yb" ] && [ "$_yb" != none ]; then
+        for _pk in "$cdir/packs"/*/rules.yarc; do
+            [ -f "$_pk" ] || continue
+            case "$_pk" in *.new.*|*.old.*|*_yarax/*) continue ;; esac
+            if ! "$_yb" -C -d filename= -d filepath= -d extension= "$_pk" /dev/null >/dev/null 2>&1; then
+                rm -rf "$st"
+                echo -e "${R}[FAIL] --bundle: ${_pk#$cdir/} cannot be loaded by ${_yb} ($("$_yb" --version 2>/dev/null)) - compiled by another YARA. Rebuild the packs with this one: ./av.sh -u${Z}" >&2
+                return 1
+            fi
+        done
+    fi
     if [ "$run" = true ]; then
         local b nonport=""
         for b in yara yarac bash grep busybox; do
@@ -7548,6 +7643,9 @@ verify() {   # once per file (a mark in $base), every time if $base is not usabl
 }
 run_in() {   # $1 = dir with av.sh; the bundled static bash works even with no bash at all
     d="$1"; shift
+    # tell the scanner where its other copies live (it leaves them out)
+    ORPHUS_RUN_BASE="$base"; ORPHUS_RUN_DIR=$(cd -P -- "$(dirname -- "$self")" 2>/dev/null && pwd -P)
+    export ORPHUS_RUN_BASE ORPHUS_RUN_DIR
     if [ -x "$d/bin/bash" ] && "$d/bin/bash" -c : 2>/dev/null; then "$d/bin/bash" "$d/av.sh" "$@"
     elif command -v bash >/dev/null 2>&1; then bash "$d/av.sh" "$@"
     else echo "[FAIL] bash not found (and the bundled bin/bash does not run)" >&2; return 2; fi
