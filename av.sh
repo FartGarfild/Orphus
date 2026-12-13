@@ -50,7 +50,10 @@
 #                          orphus.d/), or: ./orphus.run --extract-to DIR ...
 #   --bundle-sources        With --bundle: also the signature SOURCES, so the
 #                          next -u there only fetches what changed (bigger).
-#   -r, --max-ram MB        Max RAM limit in megabytes (default: 500). Enforced:
+#   -r, --max-ram MB|auto   Max RAM limit in megabytes (default: 500). "auto":
+#                            80% of the memory free at start (MemAvailable,
+#                            capped by a container limit); workers then fit it.
+#                            Enforced:
 #                            at start the worker count is cut to what fits; at
 #                            runtime, from 90% of the ceiling new yara starts
 #                            are held back, and if memory stays over it the
@@ -674,6 +677,7 @@ MAX_SCAN_MB_EXPLICIT=""  # set to 1 if -m/--max-size was explicitly
                         # passed — lets --deep raise the default without
                         # overriding a person's own explicit choice
 MAX_RAM_MB=500
+MAX_RAM_AUTO_NOTE=""    # set by --max-ram auto (_max_ram_auto)
 OUTPUT_FILE=""
 LIVE_REPORT_FILE=""    # persistent (outside WORK_DIR) file threats are
                         # appended to AS THEY'RE FOUND, so Ctrl+C/SIGTERM
@@ -1583,7 +1587,7 @@ Main options:
                           (limits: --archive-limits SIZE,EXTRACT,DEPTH,FILES)
   -I, --incremental       Skip files unchanged since the last clean scan
   -j, --workers N         Parallel workers (default: CPU count)
-  -r, --max-ram MB        RAM ceiling (default: 500)
+  -r, --max-ram MB|auto   RAM ceiling (default: 500; auto = 80% of free RAM)
   -m, --max-size MB       Deep-inspection size cap (default: 50; scripts are always checked)
   --ram-dirs MODE         Temporary data in RAM: auto (default) | none | all
   --yara-mode MODE        threads (default: one yara, several threads) | workers (one yara per worker)
@@ -2238,11 +2242,37 @@ _phys_dir() {
     if d=$(CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P); then printf '%s\n' "$d"; else printf '%s\n' "$1"; fi
 }
 
+# --max-ram auto: 80% of the memory that is free for us right now
+# (MemAvailable: what the system can give without swapping, i.e. after
+# what other services already use), and never above a container's cgroup
+# limit. Workers are then picked to fit it as usual.
+_max_ram_auto() {
+    local av=0 lim=""
+    av=$(bb awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
+    [ -n "$av" ] && [ "$av" -gt 0 ] 2>/dev/null || av=$(bb awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
+    for lim in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+        [ -r "$lim" ] || continue
+        lim=$(cat "$lim" 2>/dev/null)
+        case "$lim" in ''|max|*[!0-9]*) continue ;; esac
+        lim=$(( lim / 1048576 ))
+        [ "$lim" -gt 0 ] && [ "$lim" -lt "${av:-0}" ] && av=$lim
+        break
+    done
+    if ! [ "${av:-0}" -gt 0 ] 2>/dev/null; then
+        echo -e "${Y}[WARN] --max-ram auto: cannot read free memory here -> 500 MB${Z}" >&2
+        MAX_RAM_MB=500; return
+    fi
+    MAX_RAM_MB=$(( av * 80 / 100 ))
+    [ "$MAX_RAM_MB" -lt 256 ] && MAX_RAM_MB=256
+    MAX_RAM_AUTO_NOTE="auto: 80% of ${av} MB free"
+}
+
 # Runs right after parse_args: numeric options must be whole numbers
 # (bash arithmetic would die mid-scan on "abc"/"1.5" — or silently misread
 # "08"/"1e3"), and path options become absolute.
 normalize_args() {
     local spec opt name min val i
+    [ "$MAX_RAM_MB" = auto ] && _max_ram_auto
     for spec in -r:MAX_RAM_MB:1 -j:WORKERS:1 -m:MAX_SCAN_MB:1 \
                 "--archive-limits(SIZE):ARCHIVE_MAX_MB:1" --archive-ram-max-mb:ARCHIVE_RAM_MAX_MB:0 \
                 "--archive-limits(EXTRACT):ARCHIVE_MAX_EXTRACT_MB:1" "--archive-limits(DEPTH):ARCHIVE_MAX_DEPTH:0" \
@@ -2418,7 +2448,7 @@ init_workers() {
         WORKERS=1
     fi
 
-    echo -e "${B}[*] RAM Guard: ceiling ${C}${MAX_RAM_MB} MB${Z}"
+    echo -e "${B}[*] RAM Guard: ceiling ${C}${MAX_RAM_MB} MB${Z}${MAX_RAM_AUTO_NOTE:+ (${MAX_RAM_AUTO_NOTE})}"
 
     # Early estimate: from the previous compile's cache if there is one, else
     # from the profile table. Re-checked against the REAL compiled ruleset
