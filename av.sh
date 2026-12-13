@@ -50,7 +50,7 @@
 #                          orphus.d/), or: ./orphus.run --extract-to DIR ...
 #   --bundle-sources        With --bundle: also the signature SOURCES, so the
 #                          next -u there only fetches what changed (bigger).
-#   -r, --max-ram MB|auto   Max RAM limit in megabytes (default: 500). "auto":
+#   -r, --max-ram MB|auto   Max RAM limit in megabytes (default: auto). "auto":
 #                            80% of the memory free at start (MemAvailable,
 #                            capped by a container limit); workers then fit it.
 #                            Enforced:
@@ -676,7 +676,7 @@ MAX_SCAN_MB=50
 MAX_SCAN_MB_EXPLICIT=""  # set to 1 if -m/--max-size was explicitly
                         # passed — lets --deep raise the default without
                         # overriding a person's own explicit choice
-MAX_RAM_MB=500
+MAX_RAM_MB=auto        # default: 80% of free RAM (see _max_ram_auto); a number = fixed MB
 MAX_RAM_AUTO_NOTE=""    # set by --max-ram auto (_max_ram_auto)
 OUTPUT_FILE=""
 LIVE_REPORT_FILE=""    # persistent (outside WORK_DIR) file threats are
@@ -1587,7 +1587,7 @@ Main options:
                           (limits: --archive-limits SIZE,EXTRACT,DEPTH,FILES)
   -I, --incremental       Skip files unchanged since the last clean scan
   -j, --workers N         Parallel workers (default: CPU count)
-  -r, --max-ram MB|auto   RAM ceiling (default: 500; auto = 80% of free RAM)
+  -r, --max-ram MB|auto   RAM ceiling (default: auto = 80% of free RAM; or a number in MB)
   -m, --max-size MB       Deep-inspection size cap (default: 50; scripts are always checked)
   --ram-dirs MODE         Temporary data in RAM: auto (default) | none | all
   --yara-mode MODE        threads (default: one yara, several threads) | workers (one yara per worker)
