@@ -3374,7 +3374,7 @@ _yara_pack_id() {
 # line must be there unchanged. Compared as sorted lists; any difference ->
 # the caller keeps the plain ruleset.
 _yara_pack_verify() {
-    local orig="$1" packed="$2" a b
+    local orig="$1" packed="$2" srcf="${3:-}" a b c
     a=$(mktemp 2>/dev/null) || return 1
     b=$(mktemp 2>/dev/null) || { rm -f "$a"; return 1; }
     bb awk '
@@ -3389,8 +3389,19 @@ _yara_pack_verify() {
         inb && /^}$/ { inb = 0; next }
         inb { next }
         { print "L\t" $0 }' "$packed" | LC_ALL=C sort > "$b"
-    if [ -s "$a" ] && cmp -s "$a" "$b"; then rm -f "$a" "$b"; return 0; fi
-    rm -f "$a" "$b"; return 1
+    if ! { [ -s "$a" ] && cmp -s "$a" "$b"; }; then rm -f "$a" "$b"; return 1; fi
+    # the name blocks must hold exactly the packed rules, verbatim, each
+    # block under the name of the packed rule that carries its strings
+    if [ -n "$srcf" ]; then
+        bb awk '
+            /^rule [A-Za-z0-9_]+ \{ strings: \$a = \{ [^"]* \} condition: (\$a|uint16\(0\) == 0x5A4D and \$a|uint32\(0\) == 0x464c457f and \$a) \}$/ { print }' "$orig" | LC_ALL=C sort > "$a"
+        bb awk '/^\/\/ @@chunk / { next } { print }' "$srcf" | LC_ALL=C sort > "$b"
+        c=$(bb awk '/^rule orphus_clam_/ { k = $2; n = 0; next } /^  \$s[0-9]+ = / { n++; next } /^}$/ && k != "" { print k, n; k = "" }' "$packed" | LC_ALL=C sort)
+        if ! cmp -s "$a" "$b" || [ "$c" != "$(bb awk '/^\/\/ @@chunk / { if (k != "") print k, n; k = $3; n = 0; next } { n++ } END { if (k != "") print k, n }' "$srcf" | LC_ALL=C sort)" ]; then
+            rm -f "$a" "$b"; return 1
+        fi
+    fi
+    rm -f "$a" "$b"; return 0
 }
 
 # Faster ruleset: YARA walks EVERY rule's condition for EVERY file, so the
@@ -3411,12 +3422,14 @@ _yara_build_fast() {
         case "${f##*/}" in
             generated_ndb_ldb.*.yar)
                 g="${f##*/generated_ndb_ldb.}"; g="${g%.yar}"; m="${f%.yar}.packed.yar"
-                bb awk -v g="$g" -v CH=1000 '
-                    function flush(k,   c) {
+                bb awk -v g="$g" -v CH=1000 -v src="$m.src" '
+                    function flush(k,   c, nm) {
                         if (n[k] == 0) return
                         c = (k == "x") ? "any of them" : (k == "pe") ? "uint16(0) == 0x5A4D and any of them" : "uint32(0) == 0x464c457f and any of them"
-                        printf "rule orphus_clam_%s_%s_%d {\n strings:\n%s condition:\n  %s\n}\n", g, k, ++part[k], buf[k], c
-                        n[k] = 0; buf[k] = ""; packed++
+                        nm = sprintf("orphus_clam_%s_%s_%d", g, k, ++part[k])
+                        printf "rule %s {\n strings:\n%s condition:\n  %s\n}\n", nm, buf[k], c
+                        printf "// @@chunk %s\n%s", nm, orig[k] > src
+                        n[k] = 0; buf[k] = ""; orig[k] = ""; packed++
                     }
                     /^rule [A-Za-z0-9_]+ \{ strings: \$a = \{ [^"]* \} condition: (\$a|uint16\(0\) == 0x5A4D and \$a|uint32\(0\) == 0x464c457f and \$a) \}$/ {
                         s = $0; sub(/^rule [A-Za-z0-9_]+ \{ strings: \$a = /, "", s)
@@ -3424,30 +3437,36 @@ _yara_build_fast() {
                         sub(/ condition: .*$/, "", s)
                         k = (c == "$a") ? "x" : (c ~ /5A4D/) ? "pe" : "elf"
                         buf[k] = buf[k] "  $s" (++n[k]) " = " s "\n"
+                        orig[k] = orig[k] $0 "\n"
                         if (n[k] >= CH) flush(k)
                         next
                     }
                     { print }
                     END { flush("x"); flush("pe"); flush("elf"); print "// packed " packed > "/dev/stderr" }
-                ' "$f" > "$m" 2>"$m.cnt" || { rm -f "$m" "$m.cnt"; return 0; }
+                ' "$f" > "$m" 2>"$m.cnt" || { rm -f "$m" "$m.cnt" "$m.src"; return 0; }
                 nm=$(( nm + $(bb sed -n 's|^// packed ||p' "$m.cnt" 2>/dev/null || echo 0) )); rm -f "$m.cnt"
-                if ! _yara_pack_verify "$f" "$m"; then
+                if ! _yara_pack_verify "$f" "$m" "$m.src"; then
                     echo -e "${Y}  [*] ClamAV->YARA: packed copy of ${f##*/} does not match the original 1:1 -> plain ruleset (same results, slower)${Z}"
-                    rm -f "$m"; return 0
+                    rm -f "$m" "$m.src"; return 0
                 fi
-                fast+=("${a%%:*}:$m"); names+=("$a"); gens=$((gens + 1)) ;;
+                fast+=("${a%%:*}:$m"); names+=("$m.src"); gens=$((gens + 1)) ;;
             *) fast+=("$a") ;;
         esac
     done
     [ "$gens" -gt 0 ] && [ "$nm" -gt 0 ] || return 0
     local t0; t0=$(date +%s)
-    if "$YARAC_BIN" "${yara_extvars[@]}" "${names[@]}" "$yd/clamnames.yarc.tmp" >/dev/null 2>&1 \
-       && "$YARAC_BIN" "${yara_extvars[@]}" "${fast[@]}" "$yd/rules.fast.tmp" >/dev/null 2>&1 \
-       && [ -s "$yd/rules.fast.tmp" ] && [ -s "$yd/clamnames.yarc.tmp" ]; then
-        mv -f "$yd/clamnames.yarc.tmp" "$yd/clamnames.yarc" && mv -f "$yd/rules.fast.tmp" "$yd/rules.yarc"
+    # names: the original rules of every packed rule, as source, one block per
+    # packed rule. A hit loads only its own block (~1000 rules, a few MB)
+    # instead of a second copy of the whole ClamAV set - on a big pack that
+    # second copy alone was as large as the scan itself (~900 MB).
+    cat "${names[@]}" > "$yd/clamnames.src.tmp" 2>/dev/null
+    rm -f "${names[@]}"
+    if [ -s "$yd/clamnames.src.tmp" ] && "$YARAC_BIN" "${yara_extvars[@]}" "${fast[@]}" "$yd/rules.fast.tmp" >/dev/null 2>&1 \
+       && [ -s "$yd/rules.fast.tmp" ]; then
+        mv -f "$yd/clamnames.src.tmp" "$yd/clamnames.src" && mv -f "$yd/rules.fast.tmp" "$yd/rules.yarc"
         echo "  [*] ClamAV->YARA: one-string rules packed into ${nm} rule(s) for scanning, per-signature names kept for reports ($(( $(date +%s) - t0 ))s)"
     else
-        rm -f "$yd/clamnames.yarc.tmp" "$yd/rules.fast.tmp" "$yd/clamnames.yarc"
+        rm -f "$yd/clamnames.src.tmp" "$yd/rules.fast.tmp" "$yd/clamnames.src"
         echo -e "${Y}  [*] ClamAV->YARA: packing the rules for speed failed -> plain ruleset (slower scan, same results)${Z}"
     fi
     return 0
@@ -3970,6 +3989,7 @@ compile_signatures() {
         done
         if [ -s "$pack_dir/rules.yarc" ]; then
             _sig_place "$pack_dir/rules.yarc" "$out_dir/yara/rules.yarc"
+            [ -s "$pack_dir/clamnames.src" ] && _sig_place "$pack_dir/clamnames.src" "$out_dir/yara/clamnames.src"
             [ -s "$pack_dir/clamnames.yarc" ] && _sig_place "$pack_dir/clamnames.yarc" "$out_dir/yara/clamnames.yarc"
         else
             # no compiled set (no yarac when the pack was built): text fallback
@@ -6609,8 +6629,27 @@ wait_for_workers() {
 # given root PIDs. Safe by construction — the worker that owned it sees the
 # signal exit and rescans that batch file by file (see process_yara_batch), so
 # nothing is silently counted as clean. Echoes "pid mb" of the victim.
+# "<count> <biggest MB>" of the yara processes under the given pids
+_yara_rss_stats() {
+    ps -eo pid=,ppid=,rss=,comm= 2>/dev/null | bb awk -v roots="$*" -v yb="${YARA_CMD##*/}" '
+        BEGIN { n=split(roots, r, " "); for(i=1;i<=n;i++) mark[r[i]]=1 }
+        { pid[NR]=$1; ppid[NR]=$2; rss[NR]=$3; comm[NR]=$4; cnt=NR }
+        END {
+            do { ch=0
+                for(i=1;i<=cnt;i++) if(!(pid[i] in mark) && (ppid[i] in mark)) { mark[pid[i]]=1; ch=1 }
+            } while(ch)
+            c=0; best=0
+            for(i=1;i<=cnt;i++) if((pid[i] in mark) && comm[i]==yb) { c++; if (rss[i]>best) best=rss[i] }
+            print c, int(best/1024)
+        }'
+}
+
 _ram_kill_biggest_yara() {
-    local out victim
+    local out victim st
+    # ONE yara over the ceiling is the ruleset itself: killing it only sends
+    # its batch to per-file rescans that need the very same RAM (the
+    # 200-files-a-minute crawl). Only an extra copy is worth killing.
+    st=$(_yara_rss_stats "$@"); [ "${st%% *}" -ge 2 ] 2>/dev/null || return 1
     out=$(ps -eo pid=,ppid=,rss=,comm= 2>/dev/null)
     victim=$(printf '%s\n' "$out" | bb awk -v roots="$*" -v yb="${YARA_CMD##*/}" '
         BEGIN { n=split(roots, r, " "); for(i=1;i<=n;i++) mark[r[i]]=1 }
@@ -6748,6 +6787,23 @@ show_progress() {
                 [ -e "$gate_file" ] || { : > "$gate_file"; echo "$(date +%H:%M:%S) gate ON  at ${mem_mb}MB (${ram_pct}%)" >> "$ev_file"; }
             elif [ "$ram_pct" -le 75 ] && [ -e "$gate_file" ]; then
                 rm -f "$gate_file"; echo "$(date +%H:%M:%S) gate OFF at ${mem_mb}MB (${ram_pct}%)" >> "$ev_file"
+            fi
+            # How big is one copy of the ruleset? Once two would not fit under
+            # the ceiling, every yara run - the scan's own and the workers'
+            # side checks (archives, decoded base64) - takes turns: one copy
+            # in RAM at a time (see _yslot_acq). One copy alone above the
+            # ceiling: said once, and it is not killed (see above).
+            local yst ymb
+            yst=$(_yara_rss_stats "${active_pids[@]}"); ymb=${yst#* }
+            if [ "${ymb:-0}" -gt 0 ] 2>/dev/null; then
+                if [ $(( ymb * 2 )) -gt "$MAX_RAM_MB" ] && [ ! -e "$WORK_DIR/reports/.yara_one_copy" ]; then
+                    : > "$WORK_DIR/reports/.yara_one_copy"
+                    echo "$(date +%H:%M:%S) ONE-COPY one yara = ${ymb}MB: yara runs take turns" >> "$ev_file"
+                fi
+                if [ "$ymb" -gt "$MAX_RAM_MB" ] && ! grep -q '^.* RULESET-TOO-BIG' "$ev_file" 2>/dev/null; then
+                    echo "$(date +%H:%M:%S) RULESET-TOO-BIG ${ymb}MB" >> "$ev_file"
+                    printf '\n%b\n' "${Y}[WARN] One YARA process with this pack needs ~${ymb} MB, more than the RAM ceiling (${MAX_RAM_MB} MB). It is NOT killed for that (it would only get slower), but the ceiling cannot hold: use --max-ram $(( ymb * 13 / 10 + 200 )) or a smaller pack (--packs server).${Z}" >&2
+                fi
             fi
             if [ "$ram_pct" -ge 105 ]; then
                 # a mild overshoot may just be yara loading its ruleset, so give
@@ -6919,6 +6975,8 @@ build_report() {
     local ram_line="" _ev="$WORK_DIR/reports/.ram_events" _ng _nk
     if [ -s "$_ev" ]; then
         _ng=$(grep -c 'gate ON' "$_ev" 2>/dev/null); _nk=$(grep -c 'KILLED' "$_ev" 2>/dev/null)
+        _big=$(bb sed -n 's/.* RULESET-TOO-BIG \([0-9]*\)MB.*/\1/p' "$_ev" 2>/dev/null | head -1)
+        [ -n "$_big" ] && echo -e "${Y} RAM ceiling        : one YARA process needed ~${_big} MB > ${MAX_RAM_MB} MB ceiling - use --max-ram $(( _big * 13 / 10 + 200 )) or --packs server${Z}"
         ram_line="
  RAM limiter        : held back new yara starts ${_ng:-0}x, killed ${_nk:-0} yara process(es) — ceiling ${MAX_RAM_MB} MB was reached (raise --max-ram or lower -j; killed batches were rescanned per file)"
     fi
@@ -8070,7 +8128,9 @@ init_worker_state() {
         :
     elif [ -f "$SIG_DIR/yara/rules.yarc" ]; then
         HAS_YARA=true; YARA_TARGET="$SIG_DIR/yara/rules.yarc"
-        [ -s "$SIG_DIR/yara/clamnames.yarc" ] && YARA_NAMES="$SIG_DIR/yara/clamnames.yarc"
+        if [ -s "$SIG_DIR/yara/clamnames.src" ]; then YARA_NAMES="$SIG_DIR/yara/clamnames.src"
+        elif [ -s "$SIG_DIR/yara/clamnames.yarc" ]; then YARA_NAMES="$SIG_DIR/yara/clamnames.yarc"   # packs built before 0.3.4-r2
+        fi
     elif [ -f "$SIG_DIR/yara/index.yar" ]; then
         HAS_YARA=true; YARA_TARGET="$SIG_DIR/yara/index.yar"
     fi
@@ -9894,9 +9954,15 @@ _ram_gate() {
 _YSLOT=""
 _yslot_acq() {
     local n="${YARA_SLOTS:-0}" i d pid
-    [ "${AV_YARA_ROLE:-}" = "consumer" ] && return 0
-    [ "$n" -ge 1 ] 2>/dev/null || return 0
-    [ "$n" -ge "${WORKERS:-$n}" ] 2>/dev/null && [ "${YARA_THREADS:-1}" -le 1 ] && return 0
+    if [ -e "$REPORT_DIR/.yara_one_copy" ]; then
+        # two copies of the ruleset do not fit (set by the RAM watcher):
+        # everyone, the threads-mode consumer too, takes the one slot
+        n=1
+    else
+        [ "${AV_YARA_ROLE:-}" = "consumer" ] && return 0
+        [ "$n" -ge 1 ] 2>/dev/null || return 0
+        [ "$n" -ge "${WORKERS:-$n}" ] 2>/dev/null && [ "${YARA_THREADS:-1}" -le 1 ] && return 0
+    fi
     mkdir -p "$REPORT_DIR/.yslots" 2>/dev/null
     while :; do
         i=1
@@ -9931,9 +9997,25 @@ _yara_fix_names() {
         { skip = ($1 ~ /^orphus_clam_/)
           if (skip) { p = $0; sub(/^[^ ]+ /, "", p); if (!(p in seen)) { seen[p] = 1; print p > lf } }
           else print }')
-    _yslot_acq
-    named=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "$@" --scan-list "$YARA_NAMES" "$lf" 2>/dev/null)
-    _yslot_rel
+    case "$YARA_NAMES" in
+        *.src)
+            # only the blocks of the packed rules that matched: a small
+            # source ruleset (no second copy of the whole set in RAM)
+            local want rf fl=() x
+            want=$(printf '%s\n' "$out" | bb awk '/^orphus_clam_/ { print $1 }' | sort -u | tr '\n' ' ')
+            rf=$(mktemp 2>/dev/null) || { rm -f "$lf"; printf '%s' "$out"; return 0; }
+            bb awk -v want=" $want" '
+                BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) if (w[i] != "") need[w[i]] = 1; left = n }
+                /^\/\/ @@chunk / { if (p) { left--; if (left <= 0) exit } p = ($3 in need); next }
+                p { print }' "$YARA_NAMES" > "$rf"
+            for x in "$@"; do [ "$x" = -C ] || fl+=("$x"); done
+            named=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${fl[@]}" --scan-list "$rf" "$lf" 2>/dev/null)
+            rm -f "$rf" ;;
+        *)
+            _yslot_acq
+            named=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "$@" --scan-list "$YARA_NAMES" "$lf" 2>/dev/null)
+            _yslot_rel ;;
+    esac
     local p miss=""
     while IFS= read -r p; do
         [ -z "$p" ] && continue

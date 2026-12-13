@@ -90,3 +90,7 @@ pattern=/bin/sh -i[|]/usr/share/locale/[^/]+/LC_MESSAGES/coreutils\.mo$
 rule=(suspicious_version|invalid_xref_numbers|header_evasion)[|]/usr/share/rspamd/lualib/lua_magic/patterns\.lua$
 # ClamAV hash of the stock Apache default page (also copied to /var/www/html/index.html)
 name=Win\.Malware\.Agent-7761848-0[|]
+# UEFI boot loaders from grub/shim/systemd-boot packages (PE files) match these
+# ClamAV logical signatures once converted to YARA (offset/EP conditions lost);
+# only under the system paths, the same file anywhere else is still reported
+rule=s_(Win_Trojan_Fakesec_(887|893|894)|Legacy_Trojan_Agent_1388599)_l[0-9a-f]{8}[|]/(usr/lib/(grub|shim|systemd/boot/efi)|boot/efi/EFI)/
