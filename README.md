@@ -80,7 +80,7 @@ ClamAV, будучи чудовим рушієм, індексує мільйо�
 - Виправлення безпеки (аудит 11.11.2026): назва теки чи файлу з `|` більше не може «задовольнити» рядок `ignore_sigs` і сховати вміст; карантин не переносить файл через підмінену на symlink теку; звіти не дописуються через symlink; пісочниця `unshare` від root спершу скидає права; вивід `-P`/`--audit` без керівних символів; контрольні суми для `--setup` (`ORPHUS_PIN_*`).
 - У `ignore_sigs` системні шляхи пишуться з прив'язкою до початку: `[|]/usr/share/x/` (працює і для копії диска відносно `-d`/`--offline-root`). Форма `[|][^|]*/x/` збігається будь-де, зокрема в `public_html/x/`.
 - Назви правил, конвертованих із ClamAV, тепер сталі між `-u` (`s_<назва>_<n|l><хеш>`).
-- `-u` підтягує з цієї гілки (`Oprhus-patched`) спільний `ignore_sigs` (у `signatures/ignore_sigs.upstream`) і спільні сигнатури з реальних інцидентів (`signatures/custom/orphus-shared.sha256`, `signatures/yara/orphus-shared/orphus.yar`). Биті рядки, YARA з `include` чи без компіляції відкидаються, лишається попередня копія. Твій локальний `signatures/ignore_sigs` не чіпається. Інше джерело або вимкнути: `ORPHUS_REPO_URL=<url>` / `none`.
+- `-u` підтягує з цієї гілки (`Oprhus-patched`) спільний `ignore_sigs` (у `signatures/ignore_sigs.upstream`) і спільні сигнатури з реальних інцидентів (`signatures/custom/orphus-shared.sha256`, `signatures/yara/orphus-shared/orphus.yar`), а також відфільтровані правила YARAify від abuse.ch (`signatures/yara/yaraify/yaraify.yar`). Биті рядки, YARA з `include` чи без компіляції відкидаються, лишається попередня копія. Твій локальний `signatures/ignore_sigs` не чіпається. Інше джерело або вимкнути: `ORPHUS_REPO_URL=<url>` / `none`.
 - ARM: автозавантаження busybox поки вимкнене — свій бінарник у `bin/busybox` або `--busybox-url URL`.
 
 ## Встановлення
@@ -116,6 +116,7 @@ git clone <repo> && cd <repo>
 | `signatures.sha256` | шаблон бази сигнатур (формати й приклади) |
 | `signatures/ignore_sigs` | готові виключення відомих хибних спрацювань; береться автоматично |
 | `signatures/custom/orphus-shared.sha256`, `signatures/yara/orphus-shared/orphus.yar` | спільні сигнатури з реальних інцидентів (оновлюються через `-u`) |
+| `signatures/yara/yaraify/yaraify.yar` | правила YARAify (abuse.ch, знімок 2026-12-18): прибрано ті, що не компілюються, і ті, що спрацювали на чистих файлах. Входять у паки `server` і `all` (категорія `malware`), у `hosting` — ні. Ліцензії в `meta` кожного правила (здебільшого без вказаної, є CC0, MIT, CC BY-NC-SA, DRL 1.1) |
 | `signatures/kernel_refs/ubuntu.tsv` | еталонні хеші ядер Ubuntu для `-K` / `--offline-root` |
 | `tools/gen_kernel_refs.py` | генератор `kernel_refs/*.tsv` (ubuntu debian alma rocky centos) |
 

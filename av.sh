@@ -2617,7 +2617,7 @@ update_shared_signatures() {
     base=$(_orphus_repo_url)
     [ -n "$base" ] || { echo "  - shared signatures: disabled (ORPHUS_REPO_URL=none)"; return 0; }
     echo "[*] Shared signatures (project repository)..."
-    mkdir -p "$sig_dir/custom" "$sig_dir/yara/orphus-shared"
+    mkdir -p "$sig_dir/custom"
     # hashes
     tmp=$(mktemp "$sig_dir/custom/.shared.dl.XXXXXX" 2>/dev/null) || return 0
     net_fetch "$base/signatures/custom/orphus-shared.sha256" "$tmp" 15 "" 5 >/dev/null 2>&1
@@ -2635,22 +2635,32 @@ update_shared_signatures() {
         echo "  ! shared hashes: download failed -> keeping the previous copy"
     fi
     rm -f "$tmp" "$tmp.ok"
-    # YARA rules
-    tmp=$(mktemp "$sig_dir/yara/orphus-shared/.dl.XXXXXX" 2>/dev/null) || return 0
-    net_fetch "$base/signatures/yara/orphus-shared/orphus.yar" "$tmp" 15 "" 5 >/dev/null 2>&1
+    # YARA rules: our own set and the filtered YARAify snapshot
+    _shared_yara_fetch "$sig_dir" "$base" orphus-shared orphus.yar "shared YARA rules"
+    _shared_yara_fetch "$sig_dir" "$base" yaraify yaraify.yar "YARAify rules"
+    return 0
+}
+# $1 sig_dir  $2 repo base URL  $3 subdir of yara/  $4 file  $5 label
+# Downloads signatures/yara/$3/$4 from the project repository; the new copy
+# replaces the old one only if it has no 'include', compiles and has rules.
+_shared_yara_fetch() {
+    local sig_dir="$1" base="$2" sub="$3" file="$4" label="$5" tmp n
+    mkdir -p "$sig_dir/yara/$sub"
+    tmp=$(mktemp "$sig_dir/yara/$sub/.dl.XXXXXX" 2>/dev/null) || return 0
+    net_fetch "$base/signatures/yara/$sub/$file" "$tmp" 30 "" 5 >/dev/null 2>&1
     detect_yarac
     if [ ! -s "$tmp" ] || bb head -c 2000 "$tmp" | bb grep -qiE '<(html|!doctype)'; then
-        echo "  ! shared YARA rules: download failed -> keeping the previous copy"
+        echo "  ! $label: download failed -> keeping the previous copy"
     elif bb grep -qE '^[[:space:]]*include[[:space:]]' "$tmp"; then
-        echo -e "  ${Y}[WARN] shared YARA rules contain 'include' -> rejected, keeping the previous copy${Z}"
+        echo -e "  ${Y}[WARN] $label contain 'include' -> rejected, keeping the previous copy${Z}"
     elif [ -n "$YARAC_BIN" ] && ! "$YARAC_BIN" "$tmp" /dev/null >/dev/null 2>&1; then
-        echo -e "  ${Y}[WARN] shared YARA rules do not compile -> rejected, keeping the previous copy${Z}"
+        echo -e "  ${Y}[WARN] $label do not compile -> rejected, keeping the previous copy${Z}"
     elif ! bb grep -qE '^[[:space:]]*((private|global)[[:space:]]+)*rule[[:space:]]' "$tmp"; then
-        echo "  ! shared YARA rules: no rule in the file -> keeping the previous copy"
+        echo "  ! $label: no rule in the file -> keeping the previous copy"
     else
         n=$(bb grep -cE '^[[:space:]]*((private|global)[[:space:]]+)*rule[[:space:]]' "$tmp")
-        mv -f "$tmp" "$sig_dir/yara/orphus-shared/orphus.yar"
-        echo "  ✓ shared YARA rules: $n"
+        mv -f "$tmp" "$sig_dir/yara/$sub/$file"
+        echo "  ✓ $label: $n"
     fi
     rm -f "$tmp"
     return 0
@@ -3581,6 +3591,7 @@ _yara_category_set() {
     b="${p##*/}"
     case "$p" in
         */signature-base/yara/*|*/signature-base/vendor/*|*/signature-base/tests/*|*/yara/rules/*) ;;
+        */yara/yaraify/*) _YCAT=malware; return ;;   # YARAify: mostly Windows malware -> server/all, not hosting
         *) _YCAT="-"; return ;;
     esac
     case "$b" in index.yar|*_index.yar|index_*.yar) _YCAT=index; return ;; esac
