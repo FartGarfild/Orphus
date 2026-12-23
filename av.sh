@@ -258,7 +258,19 @@
 #   -b, --busybox PATH      Explicit path to an existing busybox binary
 #   --mb-key KEY            MalwareBazaar Auth-Key for -u (optional; or the
 #                            environment variable ORPHUS_MB_KEY)
-#   -q, --quarantine        Enable quarantine mode (default dir: ./quarantine)
+#   -q, --quarantine        Enable quarantine mode (default dir: ./quarantine).
+#                            Moves files with a signature hit (hash, YARA,
+#                            string). Only reported, never moved: system paths
+#                            (/usr /etc /bin /lib* /boot /var/lib /var/spool
+#                            /var/mail), files that could not be scanned,
+#                            heuristic findings, archives with a hit inside
+#   --quarantine-exact      -q, but only files whose hash is known malware
+#   --quarantine-all        -q, plus heuristic findings and whole archives
+#   --quarantine-max N      Move at most N files per scan (with -w: per hour),
+#                            only report the rest (default: 100, 0 = no limit)
+#   --restore list|PATH     List the quarantine, or put PATH back with its owner
+#                            and mode (never over an existing file). Another
+#                            directory: --quarantine-dir PATH
 #   --quarantine-dir PATH   Enable quarantine mode with a custom directory
 #   --quarantine-perm MODE  chmod mode for quarantined files (default: 0400,
 #                            i.e. read-only, not executable)
@@ -270,7 +282,7 @@
 #                            whole point is running/watching continuously,
 #                            which is exactly when both pay off.
 #   --watch-interval SEC    Polling interval for the fallback watcher (default: 5)
-#   -I, --incremental        Skip files unchanged (mtime+size) since they
+#   -I, --incremental        Skip files unchanged (ctime+inode+size) since they
 #                            were last found clean, using a persistent
 #                            cache under the signature dir. Auto-on for -w;
 #                            use --no-incremental to force it off there.
@@ -394,6 +406,8 @@
 #                            self-hosted since no upstream exists for yara)
 #   --busybox-url URL         Override the busybox download URL (internal
 #                            mirror), same idea as --yara-url
+#   --yara-sha256 HEX         Required with --yara-url: the sha256 the
+#                            downloaded file must have (it runs as root)
 #   --setup --compile         Force compiling from source even if
 #                            --yara-url is also given
 #   --setup --force           Reinstall/rebuild even if bin/yara already exists
@@ -405,6 +419,14 @@
 #                            is no longer evidence. --quarantine-dry-run needs no --force.
 #   --check-deps             Print bundled/system/missing status for
 #                            busybox and yara/yarac, then exit
+#
+#   Exit code of a scan: 0 = nothing found, 1 = threats found, 2 = error or
+#   incomplete scan (YARA failed, a worker died, no such -d...), 3 = the
+#   --offline-root disk is not read-only. Archives that do not open (damaged,
+#   encrypted) are listed in <report>.unchecked and do not change the code.
+#   -u and --setup: 1 = some step failed. ORPHUS_PROGRESS=1 draws the progress
+#   panel even when the output is not a terminal.
+#
 #   -h, --help               Short help (main options and examples)
 #   --help-all               This full reference (also runs --check-deps)
 #   --debug                   Keep --setup's build/compile logs
@@ -833,6 +855,7 @@ SETUP_COMPILE_ONLY=false # --setup --compile: skip --yara-url, always compile
 DO_CHECK_DEPS=false     # --check-deps: print dependency status and exit
 YARA_URL_ARG=""         # --yara-url: fetch a prebuilt yara/yarac tarball
                         # instead of compiling from source (own mirror/CDN)
+YARA_SHA256_ARG="${YARA_SHA256_ARG:-}"   # --yara-sha256: expected hash of the --yara-url file
 BUSYBOX_URL_ARG=""      # --busybox-url: override the busybox download URL
 
 # --- Quarantine ---
@@ -840,7 +863,7 @@ QUARANTINE_ENABLED=false
 QUARANTINE_DRY_RUN=false   # --quarantine-dry-run: report what WOULD be
                         # quarantined without moving anything — see the
                         # comment where it's checked in quarantine_file()
-QUARANTINE_SKIP_ARCHIVES=false  # always false now (with -q archives are quarantined too); --no-quarantine-archives: when a threat
+QUARANTINE_SKIP_ARCHIVES=true   # false with --quarantine-all: when a threat
                         # is found INSIDE an archive member, the file
                         # that gets quarantined is necessarily the whole
                         # ARCHIVE CONTAINER (there's no way to cleanly
@@ -850,6 +873,16 @@ QUARANTINE_SKIP_ARCHIVES=false  # always false now (with -q archives are quarant
                         # the flagged one. This reports the finding as
                         # normal but leaves the container in place,
                         # letting a person review and decide by hand.
+QUARANTINE_LEVEL=match     # what -q moves (everything is always reported):
+                        # exact = known-malware hashes only (--quarantine-exact)
+                        # match = hashes + YARA / string / hex signatures
+                        # all   = also heuristics and whole archives (--quarantine-all)
+                        # never moved: system paths, files that were not
+                        # (fully) checked - SCAN_TIMEOUT / SCAN_ABORTED
+QUARANTINE_MAX=100         # --quarantine-max N: files moved per scan (per hour
+                        # with -w), then only reported: one bad signature must
+                        # not take down every site. 0 = no limit
+RESTORE_ARG=""          # --restore list | PATH
 QUARANTINE_DIR="${SCRIPT_DIR}/quarantine"
 QUARANTINE_PERM="0400"   # read-only, not executable (NOT literal "100" —
                           # that means --x------, the opposite)
@@ -947,6 +980,9 @@ HAS_SETSID=false       # set once in launch_workers()/start_realtime_worker()
 TF=0            # files scanned (total across workers)
 TT=0            # threats found (total across workers)
 QC=0            # quarantined (total across workers)
+SCAN_INCOMPLETE=""   # why the scan is not complete ("; "-separated): no CLEAN, exit code 2
+UNCHK_ARCH=0    # archives that could not be (fully) opened
+TT_REAL=0       # threats without the "could not be scanned" entries
 SC=0            # suppressed by ignore_sigs (total across workers)
 SPEED=0
 RPT=""          # final report text
@@ -1021,6 +1057,10 @@ net_fetch() {
     # comment on it further down).
     local url="$1" dest="$2" timeout="${3:-10}" ua="${4:-}" max_mb="${5:-300}"
     local max_bytes=$(( max_mb * 1024 * 1024 ))
+    # The downloader's exit code counts too: a connection cut half-way leaves
+    # a non-empty file, and half a signature database was installed as a
+    # success. A failed tool falls through to the next one.
+    local frc
 
     _fetch_size_ok() {
         local f="$1" sz
@@ -1061,11 +1101,11 @@ net_fetch() {
         # post-download size check below is the real, verified
         # protection regardless of which tool ran.
         if [ -n "$ua" ]; then
-            wget -q --tries=2 --timeout="$timeout" -U "$ua" -O "$dest" "$url" 2>/dev/null
+            wget -q --tries=2 --timeout="$timeout" -U "$ua" -O "$dest" "$url" 2>/dev/null; frc=$?
         else
-            wget -q --tries=2 --timeout="$timeout" -O "$dest" "$url" 2>/dev/null
+            wget -q --tries=2 --timeout="$timeout" -O "$dest" "$url" 2>/dev/null; frc=$?
         fi
-        if _fetch_size_ok "$dest"; then return 0; else rm -f "$dest" 2>/dev/null; fi
+        if [ "$frc" -eq 0 ] && _fetch_size_ok "$dest"; then return 0; else rm -f "$dest" 2>/dev/null; fi
     fi
     if command -v curl &>/dev/null; then
         # NOTE: --max-filesize also dropped here, same reasoning as -Q
@@ -1079,20 +1119,20 @@ net_fetch() {
         # (including its own edge case — see the comment on it above),
         # so that's what all three downloaders rely on uniformly now.
         if [ -n "$ua" ]; then
-            curl -fsSL -A "$ua" --connect-timeout "$timeout" --speed-limit 1024 --speed-time 60 --max-time 1800 -o "$dest" "$url" 2>/dev/null
+            curl -fsSL -A "$ua" --connect-timeout "$timeout" --speed-limit 1024 --speed-time 60 --max-time 1800 -o "$dest" "$url" 2>/dev/null; frc=$?
         else
-            curl -fsSL --connect-timeout "$timeout" --speed-limit 1024 --speed-time 60 --max-time 1800 -o "$dest" "$url" 2>/dev/null
+            curl -fsSL --connect-timeout "$timeout" --speed-limit 1024 --speed-time 60 --max-time 1800 -o "$dest" "$url" 2>/dev/null; frc=$?
         fi
-        if _fetch_size_ok "$dest"; then return 0; else rm -f "$dest" 2>/dev/null; fi
+        if [ "$frc" -eq 0 ] && _fetch_size_ok "$dest"; then return 0; else rm -f "$dest" 2>/dev/null; fi
     fi
     if [ -n "$BUSYBOX_BIN" ] && "$BUSYBOX_BIN" wget --help &>/dev/null 2>&1; then
         case "$url" in https://*) echo -e "${Y:-}[WARN] No system wget/curl -> busybox wget, which does NOT verify TLS certificates: $url${Z:-}" >&2 ;; esac
         if [ -n "$ua" ]; then
-            "$BUSYBOX_BIN" wget -q -T "$timeout" -U "$ua" -O "$dest" "$url" 2>/dev/null
+            "$BUSYBOX_BIN" wget -q -T "$timeout" -U "$ua" -O "$dest" "$url" 2>/dev/null; frc=$?
         else
-            "$BUSYBOX_BIN" wget -q -T "$timeout" -O "$dest" "$url" 2>/dev/null
+            "$BUSYBOX_BIN" wget -q -T "$timeout" -O "$dest" "$url" 2>/dev/null; frc=$?
         fi
-        if _fetch_size_ok "$dest"; then return 0; else rm -f "$dest" 2>/dev/null; fi
+        if [ "$frc" -eq 0 ] && _fetch_size_ok "$dest"; then return 0; else rm -f "$dest" 2>/dev/null; fi
     fi
     rm -f "$dest" 2>/dev/null
     return 1
@@ -1105,7 +1145,9 @@ net_fetch() {
 # Pins belong to the default versions/URLs only: another version
 # (SETUP_*_VERSION) or URL (--busybox-url, --yara-url) is not checked
 # against them.
-PIN_BUSYBOX_X86_64="${ORPHUS_PIN_BUSYBOX_X86_64:-}"     # busybox 1.35.0 x86_64 musl (busybox.net)
+# busybox 1.35.0 x86_64 musl (busybox.net). The vendor publishes no checksum
+# for it; the value is the one several independent projects pin for this URL.
+PIN_BUSYBOX_X86_64="${ORPHUS_PIN_BUSYBOX_X86_64-6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348}"
 # yara v4.5.8 GitHub tag archive: GitHub generates these on the fly, and in
 # 2023 a compression change altered such hashes without any tampering, so a
 # mismatch here only WARNS. The value equals `git archive` of tag v4.5.8
@@ -1580,7 +1622,9 @@ Main options:
   --packs PACK            Signatures: hosting | server (default) | all | full, or items
                           joined with + (hosting+pe, webshell+linux); -u: a,b,c
   -o, --output FILE       Also save the report to FILE
-  -q, --quarantine        Move detected files to quarantine/ (--quarantine-dry-run: list only)
+  -q, --quarantine        Move files with signature hits to quarantine/ (--quarantine-dry-run:
+                          list only; --quarantine-exact: known hashes only; --quarantine-max N)
+  --restore list|PATH     Show the quarantine / put a file back with its owner and mode
   -w, --real-time         After the scan, watch for new files (implies -I)
   -X, --exclude PATH      Skip a file or directory (repeatable)
   -A, --scan-archives     Also look inside zip/tar/gz/7z archives
@@ -1600,6 +1644,9 @@ Main options:
   --offline-root PATH     Inspect a mounted, not booted disk (must be read-only; --force overrides)
   --setup                 Install yara/yarac/grep/bash into bin/, then exit
   --check-deps            Show busybox/yara/grep status, then exit
+
+Exit code of a scan: 0 nothing found, 1 threats found, 2 error or incomplete scan,
+3 the --offline-root disk is not read-only. -u / --setup: 1 if a step failed.
 
 Full option list, examples and the --audit legend: ${me} --help-all
 EOF
@@ -1716,6 +1763,19 @@ install_yara_from_url() {
 
     if ! net_fetch "$url" "$dest" 60; then
         echo -e "${R}[FAIL] Download failed (bad URL, or unreachable from this machine)${Z}"
+        rm -rf "$workdir"
+        return 1
+    fi
+    # These binaries run as root: the person must say which file they expect.
+    local h want="${YARA_SHA256_ARG,,}"
+    h=$(_sha256_of "$dest")
+    if [ -z "$want" ] || [ "$h" != "$want" ]; then
+        if [ -z "$want" ]; then
+            echo -e "${R}[FAIL] --yara-url needs --yara-sha256 HEX (these programs run as root).${Z}"
+            echo "       The downloaded file has sha256 ${h:-unknown}: compare it with the publisher's value, then add --yara-sha256."
+        else
+            echo -e "${R}[FAIL] --yara-url: sha256 ${h:-unknown} is not the expected ${want} -> not installed${Z}"
+        fi
         rm -rf "$workdir"
         return 1
     fi
@@ -2015,33 +2075,39 @@ run_self_setup() {
     echo -e "${B}=== av_scan.sh self-setup ===${Z}"
     echo "Target: $SCRIPT_DIR/bin/{yara,yarac,grep}"
     echo ""
+    local failed=""
 
     if [ -x "$SCRIPT_DIR/bin/yara" ] && [ -x "$SCRIPT_DIR/bin/yarac" ] && [ "${SETUP_FORCE:-false}" != true ]; then
         echo -e "${G}[OK] bin/yara and bin/yarac already present -> nothing to do (use --setup --force to rebuild)${Z}"
     elif [ -n "$YARA_URL_ARG" ] && [ "${SETUP_COMPILE_ONLY:-false}" != true ]; then
         install_yara_from_url "$YARA_URL_ARG" || {
             echo -e "${Y}[WARN] Prebuilt install failed -> falling back to compiling from source${Z}"
-            build_yara_from_source
+            build_yara_from_source || failed+=" yara"
         }
     else
-        build_yara_from_source
+        build_yara_from_source || failed+=" yara"
     fi
 
     echo ""
-    build_grep_from_source
+    build_grep_from_source || failed+=" grep"
 
     echo ""
-    build_bash_from_source
+    build_bash_from_source || failed+=" bash"
 
     # busybox too, while we're setting things up, if it isn't there yet.
     if [ ! -x "$SCRIPT_DIR/bin/busybox" ]; then
         echo ""
         echo "[*] busybox not bundled yet — attempting the same auto-download used at scan time..."
         BUSYBOX_BIN=""
-        AV_SETUP_MODE=1 ensure_busybox
+        AV_SETUP_MODE=1 ensure_busybox || { [ -n "$(busybox_url)" ] && failed+=" busybox"; }
     fi
 
     echo ""
+    if [ -n "$failed" ]; then
+        echo -e "${R}[FAIL] Setup finished with errors, NOT installed:${failed}${Z} (see the messages above)"
+        case "$failed" in *" yara"*) command -v yara &>/dev/null || echo -e "${R}       There is no yara on this system: a scan would use hashes and strings only.${Z}" ;; esac
+        return 1
+    fi
     echo -e "${G}[OK] Setup complete.${Z} Re-run $0 --help to confirm dependency status."
     return 0
 }
@@ -2054,9 +2120,9 @@ parse_args() {
             -r|--max-ram|-j|--workers|-d|--dir|-s|--sigs|-m|--max-size|-o|--output|--ignore-sigs|-X|--exclude|\
             --archive-max-mb|--archive-ram-max-mb|--archive-max-extract-mb|--archive-max-depth|--archive-max-files|\
             --yara-timeout|--yara-rules|--sandbox-mode|--offline-root|--audit-since|--long-time-threshold|\
-            -b|--busybox|--busybox-url|--yara-url|--mb-key|--quarantine-dir|--quarantine-perm|--incremental-cache|\
+            -b|--busybox|--busybox-url|--yara-url|--yara-sha256|--restore|--quarantine-max|--mb-key|--quarantine-dir|--quarantine-perm|--incremental-cache|\
             --watch-interval|--max-hex-patterns|--batch-size|--heur-batch-size|--pe-batch-size|--yara-engine|--yara-mode|--yara-threads|--packs|--bundle|--bundle-kind)
-                [ $# -ge 2 ] || { echo "[FAIL] $1 needs a value" >&2; exit 1; } ;;
+                [ $# -ge 2 ] || { echo "[FAIL] $1 needs a value" >&2; exit 2; } ;;
         esac
         case "$1" in
             -u|--update)     DO_UPDATE=true; shift ;;
@@ -2065,7 +2131,7 @@ parse_args() {
             --bundle-kind)
                 case "${2:-}" in
                     auto|sqfs|tgz) BUNDLE_KIND="$2" ;;
-                    *) echo "[FAIL] --bundle-kind requires auto, sqfs or tgz (got: '${2:-<missing>}')" >&2; exit 1 ;;
+                    *) echo "[FAIL] --bundle-kind requires auto, sqfs or tgz (got: '${2:-<missing>}')" >&2; exit 2 ;;
                 esac
                 shift 2 ;;
             -r|--max-ram)    MAX_RAM_MB="$2"; shift 2 ;;
@@ -2078,10 +2144,10 @@ parse_args() {
             -X|--exclude)    EXCLUDE_PATHS+=("$2"); shift 2 ;;
             -A|--scan-archives)  SCAN_ARCHIVES=true; shift ;;
             --archive-limits)
-                [ $# -ge 2 ] || { echo "[FAIL] --archive-limits needs SIZE,EXTRACT,DEPTH,FILES" >&2; exit 1; }
+                [ $# -ge 2 ] || { echo "[FAIL] --archive-limits needs SIZE,EXTRACT,DEPTH,FILES" >&2; exit 2; }
                 local _al _a1 _a2 _a3 _a4 _ax
                 IFS=',' read -r _a1 _a2 _a3 _a4 _ax <<< "$2,"
-                if [ -n "$_ax" ]; then echo "[FAIL] --archive-limits takes 4 fields: SIZE,EXTRACT,DEPTH,FILES (got: '$2')" >&2; exit 1; fi
+                if [ -n "$_ax" ]; then echo "[FAIL] --archive-limits takes 4 fields: SIZE,EXTRACT,DEPTH,FILES (got: '$2')" >&2; exit 2; fi
                 [ -n "$_a1" ] && ARCHIVE_MAX_MB="$_a1"
                 [ -n "$_a2" ] && ARCHIVE_MAX_EXTRACT_MB="$_a2"
                 [ -n "$_a3" ] && ARCHIVE_MAX_DEPTH="$_a3"
@@ -2097,31 +2163,31 @@ parse_args() {
                 # YARA-X was tried in 0.3.4 and dropped: no gain over YARA
                 case "${2:-}" in
                     yara) ;;
-                    *) echo "[FAIL] --yara-engine: YARA-X support was removed, only the classic YARA engine is used (drop the option)" >&2; exit 1 ;;
+                    *) echo "[FAIL] --yara-engine: YARA-X support was removed, only the classic YARA engine is used (drop the option)" >&2; exit 2 ;;
                 esac
                 shift 2 ;;
             --yara-mode)
                 case "${2:-}" in
                     threads|workers) YARA_MODE="$2" ;;
-                    *) echo "[FAIL] --yara-mode requires threads or workers (got: '${2:-<missing>}')" >&2; exit 1 ;;
+                    *) echo "[FAIL] --yara-mode requires threads or workers (got: '${2:-<missing>}')" >&2; exit 2 ;;
                 esac
                 shift 2 ;;
             --yara-threads)
                 case "${2:-}" in
-                    ""|*[!0-9]*) echo "[FAIL] --yara-threads requires a whole number (got: '${2:-<missing>}')" >&2; exit 1 ;;
+                    ""|*[!0-9]*) echo "[FAIL] --yara-threads requires a whole number (got: '${2:-<missing>}')" >&2; exit 2 ;;
                 esac
                 YARA_THREADS_ARG="$2"; shift 2 ;;
             --yara-rules)             _deprecated --yara-rules "--packs ${2//,/+}"
-                                      _yara_validate_spec "$2" || exit 1; PACKS_SPEC="${2//,/+}"; shift 2 ;;
-            --packs)                  [ $# -ge 2 ] || { echo "[FAIL] --packs needs a value" >&2; exit 1; }
-                                      _pack_validate "$2" || exit 1; PACKS_SPEC="$2"; shift 2 ;;
-            --clam-groups)            [ $# -ge 2 ] || { echo "[FAIL] --clam-groups needs a value" >&2; exit 1; }
+                                      _yara_validate_spec "$2" || exit 2; PACKS_SPEC="${2//,/+}"; shift 2 ;;
+            --packs)                  [ $# -ge 2 ] || { echo "[FAIL] --packs needs a value" >&2; exit 2; }
+                                      _pack_validate "$2" || exit 2; PACKS_SPEC="$2"; shift 2 ;;
+            --clam-groups)            [ $# -ge 2 ] || { echo "[FAIL] --clam-groups needs a value" >&2; exit 2; }
                                       _deprecated --clam-groups "--packs <pack>+<group> (note: + ADDS groups to the pack, --clam-groups replaced them)"
-                                      _clam_validate_groups "$2" || exit 1; CLAM_GROUPS_ARG="$2"; shift 2 ;;
+                                      _clam_validate_groups "$2" || exit 2; CLAM_GROUPS_ARG="$2"; shift 2 ;;
             --yara-all)               _deprecated --yara-all "--packs full"; YARA_ALL=true; shift ;;
             --clam-pua)               CLAM_PUA=true; shift ;;
             --media-fast)             MEDIA_FAST=true; shift ;;
-            --explain)                [ $# -ge 2 ] || { echo "[FAIL] --explain needs a file" >&2; exit 1; }
+            --explain)                [ $# -ge 2 ] || { echo "[FAIL] --explain needs a file" >&2; exit 2; }
                                       EXPLAIN_FILE="$2"; shift 2 ;;
             --sandbox-mode)
                 # FIX (real bug reported): "$2" used to be accepted
@@ -2137,7 +2203,7 @@ parse_args() {
                 # two flags at once.
                 case "$2" in
                     auto|bwrap|unshare|chroot|simple|none) : ;;
-                    *) echo "[FAIL] --sandbox-mode requires one of: auto|bwrap|unshare|chroot|simple|none (got: '${2:-<missing>}')" >&2; exit 1 ;;
+                    *) echo "[FAIL] --sandbox-mode requires one of: auto|bwrap|unshare|chroot|simple|none (got: '${2:-<missing>}')" >&2; exit 2 ;;
                 esac
                 SANDBOX_MODE="$2"; shift 2 ;;
             -P|--scan-processes) SCAN_PROCESSES=true; shift ;;
@@ -2178,7 +2244,7 @@ parse_args() {
             --ram-dirs)
                 case "${2:-}" in
                     auto|none|all) RAM_DIRS="$2" ;;
-                    *) echo "[FAIL] --ram-dirs requires auto, none or all (got: '${2:-<missing>}')" >&2; exit 1 ;;
+                    *) echo "[FAIL] --ram-dirs requires auto, none or all (got: '${2:-<missing>}')" >&2; exit 2 ;;
                 esac
                 shift 2 ;;
             --no-ram)        _deprecated --no-ram "--ram-dirs none"; RAM_DIRS=none; shift ;;
@@ -2186,11 +2252,16 @@ parse_args() {
             -b|--busybox)    BUSYBOX_PATH_ARG="$2"; shift 2 ;;
             --busybox-url)   BUSYBOX_URL_ARG="$2"; shift 2 ;;
             --yara-url)      YARA_URL_ARG="$2"; shift 2 ;;
+            --yara-sha256)   YARA_SHA256_ARG="$2"; shift 2 ;;
+            --restore)       RESTORE_ARG="$2"; shift 2 ;;
+            --quarantine-exact) QUARANTINE_ENABLED=true; QUARANTINE_LEVEL=exact; shift ;;
+            --quarantine-all)   QUARANTINE_ENABLED=true; QUARANTINE_LEVEL=all; shift ;;
+            --quarantine-max)   QUARANTINE_MAX="$2"; shift 2 ;;
             --mb-key)        MB_KEY="$2"; shift 2 ;;
             -q|--quarantine) QUARANTINE_ENABLED=true; shift ;;
             --quarantine-dry-run) QUARANTINE_ENABLED=true; QUARANTINE_DRY_RUN=true; shift ;;
             --debug)         DEBUG_MODE=true; shift ;;
-            --no-quarantine-archives) _deprecated --no-quarantine-archives "(nothing: with -q archives are quarantined too)"; shift ;;
+            --no-quarantine-archives) _deprecated --no-quarantine-archives "(nothing: archives are not moved unless --quarantine-all)"; shift ;;
             --quarantine-dir)  QUARANTINE_ENABLED=true; QUARANTINE_DIR="$2"; shift 2 ;;
             --quarantine-perm) QUARANTINE_PERM="$2"; shift 2 ;;
             -w|--real-time|--realtime) REALTIME_MODE=true; shift ;;
@@ -2211,7 +2282,7 @@ parse_args() {
             --check-deps)    DO_CHECK_DEPS=true; shift ;;
             -h|--help)       usage ;;
             --help-all)      usage_all ;;
-            *) echo "Unknown parameter: $1"; exit 1 ;;
+            *) echo "Unknown parameter: $1"; exit 2 ;;
         esac
     done
 }
@@ -2276,7 +2347,7 @@ normalize_args() {
     for spec in -r:MAX_RAM_MB:1 -j:WORKERS:1 -m:MAX_SCAN_MB:1 \
                 "--archive-limits(SIZE):ARCHIVE_MAX_MB:1" --archive-ram-max-mb:ARCHIVE_RAM_MAX_MB:0 \
                 "--archive-limits(EXTRACT):ARCHIVE_MAX_EXTRACT_MB:1" "--archive-limits(DEPTH):ARCHIVE_MAX_DEPTH:0" \
-                "--archive-limits(FILES):ARCHIVE_MAX_FILES:1" --yara-timeout:YARA_TIMEOUT_SEC:1 \
+                "--archive-limits(FILES):ARCHIVE_MAX_FILES:1" --quarantine-max:QUARANTINE_MAX:0 --yara-timeout:YARA_TIMEOUT_SEC:1 \
                 "-L(SEC):LONG_TIME_THRESHOLD_SEC:0" --watch-interval:WATCH_INTERVAL:1 \
                 "max-hex-patterns(ORPHUS_MAX_HEX_PATTERNS):MAX_HEX_PATTERNS:0" --batch-size:BATCH_SIZE:1 \
                 --heur-batch-size:HEUR_BATCH_SIZE:1 --pe-batch-size:PE_BATCH_SIZE:1; do
@@ -2285,7 +2356,7 @@ normalize_args() {
         [ "$name" = WORKERS ] && [ -z "$WORKERS_EXPLICIT" ] && continue   # "" = auto
         if ! [[ "$val" =~ ^[0-9]{1,9}$ ]] || [ $(( 10#$val )) -lt "$min" ]; then
             echo "[FAIL] $opt: '$val' is not a whole number >= $min" >&2
-            exit 1
+            exit 2
         fi
         printf -v "$name" '%d' "$(( 10#$val ))"
     done
@@ -2488,22 +2559,22 @@ init_quarantine() {
     # (or parent) another user controls could redirect both (symlinked
     # manifest.tsv -> /etc/passwd, the dir swapped for a symlink).
     if [ -L "$QUARANTINE_DIR" ] || { [ -e "$QUARANTINE_DIR" ] && [ ! -d "$QUARANTINE_DIR" ]; }; then
-        echo -e "${R}[FAIL] Quarantine dir is a symlink or not a directory: $QUARANTINE_DIR${Z}" >&2; exit 1
+        echo -e "${R}[FAIL] Quarantine dir is a symlink or not a directory: $QUARANTINE_DIR${Z}" >&2; exit 2
     fi
     if ! _report_dir_private "$(dirname -- "$QUARANTINE_DIR")"; then
-        echo -e "${R}[FAIL] Quarantine dir's parent can be changed by other users: $(dirname -- "$QUARANTINE_DIR") - choose a directory owned by you/root${Z}" >&2; exit 1
+        echo -e "${R}[FAIL] Quarantine dir's parent can be changed by other users: $(dirname -- "$QUARANTINE_DIR") - choose a directory owned by you/root${Z}" >&2; exit 2
     fi
     mkdir -p "$QUARANTINE_DIR" 2>/dev/null
     local _qo _qm _qf
     _qo=$(stat -c %u "$QUARANTINE_DIR" 2>/dev/null); _qm=$(stat -c %a "$QUARANTINE_DIR" 2>/dev/null)
     _qm="0000$_qm"; _qm="${_qm: -4}"
     if { [ "$_qo" != "$(id -u)" ] && [ "$_qo" != 0 ]; } || (( 8#$_qm & 8#0022 )); then
-        echo -e "${R}[FAIL] Quarantine dir is owned or writable by another user (owner uid ${_qo:-?}, mode $_qm): $QUARANTINE_DIR${Z}" >&2; exit 1
+        echo -e "${R}[FAIL] Quarantine dir is owned or writable by another user (owner uid ${_qo:-?}, mode $_qm): $QUARANTINE_DIR${Z}" >&2; exit 2
     fi
     chmod 700 "$QUARANTINE_DIR" 2>/dev/null
     _qf="$QUARANTINE_DIR/manifest.tsv"
     if [ -L "$_qf" ] || { [ -e "$_qf" ] && { [ ! -f "$_qf" ] || [ "$(stat -c %h "$_qf" 2>/dev/null)" != 1 ] || { [ "$(stat -c %u "$_qf" 2>/dev/null)" != "$(id -u)" ] && [ "$(stat -c %u "$_qf" 2>/dev/null)" != 0 ]; }; }; }; then
-        echo -e "${R}[FAIL] $_qf is a symlink, a hard link or not ours - refusing to append to it${Z}" >&2; exit 1
+        echo -e "${R}[FAIL] $_qf is a symlink, a hard link or not ours - refusing to append to it${Z}" >&2; exit 2
     fi
 
     # If quarantine is inside the scan target, quarantined files could get
@@ -2515,6 +2586,73 @@ init_quarantine() {
     esac
 
     echo -e "${C}[*] Quarantine: ${QUARANTINE_DIR} (perm ${QUARANTINE_PERM})${Z}"
+}
+
+# Is $1 the root of a (mounted) system? Itself and etc/ usr/ var/ must be real
+# directories owned by root and not writable by group/others.
+_is_system_root() {
+    local r="${1%/}" d m
+    for d in "$r/." "$r/etc" "$r/usr" "$r/var"; do
+        [ -d "$d" ] && [ ! -L "$d" ] || return 1
+        [ "$(stat -c %u "$d" 2>/dev/null)" = 0 ] || return 1
+        m=$(stat -c %a "$d" 2>/dev/null); (( 8#${m:-777} & 8#0022 )) && return 1
+    done
+    return 0
+}
+
+# --restore list | PATH : what quarantine holds / put one file back (newest
+# copy of that path, or the exact name inside the quarantine dir).
+# manifest.tsv: path, quarantined file, type, unix time, uid, gid, mode, sha256
+# (older versions wrote only the first four).
+run_restore() {
+    local what="$1" man="$QUARANTINE_DIR/manifest.tsv" src qf type ts uid gid mode sha n=0
+    [ -d "$QUARANTINE_DIR" ] || { echo -e "${R}[FAIL] No quarantine dir: $QUARANTINE_DIR (another one: --quarantine-dir PATH)${Z}" >&2; return 2; }
+    QUARANTINE_ENABLED=true; init_quarantine >/dev/null
+    [ -s "$man" ] || { echo -e "${R}[FAIL] No manifest in $QUARANTINE_DIR${Z}" >&2; return 2; }
+    if [ "$what" = list ]; then
+        while IFS=$'\t' read -r src qf type ts uid gid mode sha; do
+            qf="$QUARANTINE_DIR/${qf##*/}"; [ -f "$qf" ] || continue
+            n=$(( n + 1 ))
+            printf '%s  %s  %s\n    in quarantine: %s\n' "$(date -d "@$ts" '+%F %T' 2>/dev/null || echo "$ts")" "$type" \
+                "${src//[$'\001'-$'\037'$'\177']/?}" "${qf##*/}"
+        done < "$man"
+        echo -e "[*] ${n} file(s) in $QUARANTINE_DIR"
+        return 0
+    fi
+    local r_src="" r_qf="" r_uid="" r_gid="" r_mode="" r_sha="" want abs
+    abs=$(_abs_path "$what"); want="${what##*/}"
+    while IFS=$'\t' read -r src qf type ts uid gid mode sha; do
+        [ "$src" = "$what" ] || [ "$src" = "$abs" ] || [ "${qf##*/}" = "$want" ] || continue
+        qf="$QUARANTINE_DIR/${qf##*/}"; [ -f "$qf" ] && [ ! -L "$qf" ] || continue
+        n=$(( n + 1 )); r_src="$src"; r_qf="$qf"; r_uid="$uid"; r_gid="$gid"; r_mode="$mode"; r_sha="$sha"
+    done < "$man"
+    [ -n "$r_qf" ] || { echo -e "${R}[FAIL] Not in quarantine: $what (see --restore list)${Z}" >&2; return 2; }
+    [ "$n" -gt 1 ] && echo -e "${Y}[*] ${n} copies of this path are in quarantine -> restoring the newest (others: --restore <name in quarantine>)${Z}"
+    if [ -n "$r_sha" ] && [ "$(_sha256_of "$r_qf")" != "$r_sha" ]; then
+        echo -e "${R}[FAIL] ${r_qf##*/} changed since it was quarantined (sha256 differs) -> not restored${Z}" >&2; return 2
+    fi
+    local d="${r_src%/*}" b="${r_src##*/}" nt=""
+    [ -n "$d" ] || d=/
+    mv --help 2>&1 | grep -q -- '-T' && nt=-T
+    # Owner and mode are set while the file is still inside the 0700
+    # quarantine dir; then one mv, from the target directory itself, which
+    # must be the same real directory (no symlink on the way) and must not
+    # have such a file already.
+    if [[ "$r_uid" =~ ^[0-9]+$ && "$r_gid" =~ ^[0-9]+$ && "$r_mode" =~ ^[0-7]+$ ]]; then
+        chown "$r_uid:$r_gid" "$r_qf" 2>/dev/null; chmod "$r_mode" "$r_qf" 2>/dev/null
+    else
+        chmod 0600 "$r_qf"
+        echo -e "${Y}[WARN] Quarantined by an older version: owner and mode were not recorded -> set them yourself (now: $(id -un), 0600)${Z}"
+    fi
+    if ( cd -P -- "$d" 2>/dev/null && [ "$(pwd -P)" = "$d" ] && [ ! -e "./$b" ] && [ ! -L "./$b" ] \
+         && mv -n $nt -- "$r_qf" "./$b" 2>/dev/null && [ ! -e "$r_qf" ] ); then
+        echo -e "${G}[OK] Restored: ${r_src}${Z}"
+        echo "     It will be reported again by the next scan; if it is a false positive, add a line to ignore_sigs."
+        return 0
+    fi
+    chown "$(id -u):$(id -g)" "$r_qf" 2>/dev/null; chmod "$QUARANTINE_PERM" "$r_qf" 2>/dev/null
+    echo -e "${R}[FAIL] Not restored: ${r_src} already exists, or its directory is missing or goes through a symlink${Z}" >&2
+    return 2
 }
 
 count_quarantined() {
@@ -2851,10 +2989,10 @@ init_live_report() {
         # truncate/append to its target: refuse. An existing regular file is
         # unlinked and created anew (noclobber below), never written into —
         # so a hard link to another file is not modified either.
-        for f in "$OUTPUT_FILE" "${OUTPUT_FILE}-SUID" "${OUTPUT_FILE}-PERMS" "${OUTPUT_FILE}.slow" "${OUTPUT_FILE}.skipped"; do
+        for f in "$OUTPUT_FILE" "${OUTPUT_FILE}-SUID" "${OUTPUT_FILE}-PERMS" "${OUTPUT_FILE}.slow" "${OUTPUT_FILE}.skipped" "${OUTPUT_FILE}.unchecked"; do
             if [ -L "$f" ]; then
                 echo -e "${R}[FAIL] -o: refusing to write through a symlink: $f${Z}" >&2
-                exit 1
+                exit 2
             fi
         done
         if [ -e "$OUTPUT_FILE" ] && [ ! -d "$OUTPUT_FILE" ]; then
@@ -2917,6 +3055,16 @@ init_live_report() {
 # ============================================================================
 # 8. MODULE: signature updater
 # ============================================================================
+# Moves a completely unpacked staging dir over the installed files, one rename
+# per file (same file system). Files the new pack does not have stay.
+_stage_install() {   # $1 staging dir, $2 destination
+    local f d rc=0
+    while IFS= read -r -d '' f; do
+        f="${f#"$1"/}"; d="$2"; case "$f" in */*) d="$2/${f%/*}" ;; esac
+        mkdir -p "$d" && mv -f "$1/$f" "$2/$f" || rc=1
+    done < <(find "$1" -type f -print0)
+    return $rc
+}
 update_signatures() {
     local sig_dir="$1"
     local mb_key="${2:-}"
@@ -2924,50 +3072,60 @@ update_signatures() {
     # Downloads go to a private mktemp dir, not fixed /tmp names that a
     # local user could pre-plant as symlinks (root would write through them).
     local dl
-    dl=$(mktemp -d "${TMPDIR:-/tmp}/av_update.XXXXXX" 2>/dev/null) || { echo "[FAIL] mktemp failed"; return 1; }
+    dl=$(mktemp -d "${TMPDIR:-/tmp}/av_update.XXXXXX" 2>/dev/null) || { echo "[FAIL] mktemp failed"; UPDATE_FAILED=" mktemp"; return 1; }
 
     echo -e "\033[1;36m[*] Updating signature databases...\033[0m"
 
+    # Everything is unpacked into a staging dir first and moved over the old
+    # files only when it is complete: a broken download must never leave a
+    # half database behind. UPDATE_FAILED collects what did not work.
+    UPDATE_FAILED=""
+    local stage db hdr want old
+    for old in "${sig_dir:?}/maldet"/.new.* "${sig_dir:?}/clamav"/.new.*; do
+        [ -d "$old" ] && [ ! -L "$old" ] && rm -rf -- "${old:?}"      # an interrupted -u
+    done
+
     # 1. Maldet
     echo "[*] Maldet sigpack..."
-    net_fetch "https://cdn.rfxn.com/downloads/maldet-sigpack.tgz" "$dl/maldet-sigpack.tgz" 15
-    if [ -s "$dl/maldet-sigpack.tgz" ]; then
-        tar -xozf "$dl/maldet-sigpack.tgz" -C "$sig_dir/maldet" --strip-components=1 2>/dev/null || true
+    stage=$(mktemp -d "$sig_dir/maldet/.new.XXXXXX" 2>/dev/null)
+    if net_fetch "https://cdn.rfxn.com/downloads/maldet-sigpack.tgz" "$dl/maldet-sigpack.tgz" 15 \
+       && [ -n "$stage" ] && tar -xozf "$dl/maldet-sigpack.tgz" -C "$stage" --strip-components=1 2>/dev/null \
+       && _stage_install "$stage" "$sig_dir/maldet"; then
         echo "  ✓ Maldet: $(bb find "$sig_dir/maldet" -type f 2>/dev/null | bb wc -l | tr -d ' ') files"
-        rm -f "$dl/maldet-sigpack.tgz"
     else
-        echo "  ! Maldet download failed (skipped)"
+        echo "  ! Maldet: download failed or damaged -> keeping the previous copy"; UPDATE_FAILED+=" maldet"
     fi
+    [ -n "$stage" ] && rm -rf -- "${stage:?}"
 
     # 2. ClamAV
     echo "[*] ClamAV databases..."
     local clam_dir="$sig_dir/clamav"
-    net_fetch "https://packages.microsoft.com/clamav/main.cvd" "$dl/main.cvd" 10 "Mozilla/5.0"
-    net_fetch "https://packages.microsoft.com/clamav/daily.cvd" "$dl/daily.cvd" 10 "Mozilla/5.0"
-    if [ -s "$dl/main.cvd" ] && [ -s "$dl/daily.cvd" ]; then
-    # Check it's actually a CVD, not an HTML block page from Cloudflare
-    if head -c 11 "$dl/main.cvd" | grep -q "ClamAV-VDB"; then
-        dd if="$dl/main.cvd"  bs=512 skip=1 status=none 2>/dev/null | tar -xoz -C "$clam_dir" 2>/dev/null || true
-        dd if="$dl/daily.cvd" bs=512 skip=1 status=none 2>/dev/null | tar -xoz -C "$clam_dir" 2>/dev/null || true
-        # FIX (real annoyance reported): files packed inside a .cvd's own
-        # internal tar stream carry epoch-zero (1970-01-01) mtimes — a
-        # property of ClamAV's own packaging, not something extraction
-        # itself warns about. Left as-is, this surfaces later as noisy
-        # "implausibly old time stamp" warnings the FIRST time anyone
-        # (a backup script, `tar -cvf` of the whole install dir, etc.)
-        # tries to archive these files again. Stamped to the current
-        # time right after extraction so that epoch timestamp never
-        # propagates downstream to any other tool.
-        find "$clam_dir" -exec touch {} + 2>/dev/null
-        echo " ✓ ClamAV unpacked"
-    else
-        echo " ! ClamAV files are not valid CVD (probably Cloudflare block)"
-    fi
-    rm -f "$dl/main.cvd" "$dl/daily.cvd"
-	else
-    echo " ! ClamAV download failed (skipped)"
-	fi
-    rm -rf "$dl"
+    for db in main daily; do
+        if ! net_fetch "https://packages.microsoft.com/clamav/$db.cvd" "$dl/$db.cvd" 10 "Mozilla/5.0"; then
+            echo "  ! ClamAV $db: download failed -> keeping the previous copy"; UPDATE_FAILED+=" clamav-$db"; continue
+        fi
+        # 512-byte header: ClamAV-VDB:time:version:sigs:level:MD5 of the rest:...
+        hdr=$(head -c 512 "$dl/$db.cvd" | tr -d '\000\n')
+        case "$hdr" in ClamAV-VDB:*) ;; *)
+            echo "  ! ClamAV $db: not a valid CVD (probably a Cloudflare block) -> keeping the previous copy"; UPDATE_FAILED+=" clamav-$db"; continue ;;
+        esac
+        want=$(printf '%s' "$hdr" | grep -oE ':[0-9a-f]{32}:' | head -1 | tr -d ':')
+        if [ -n "$want" ] && [ "$(tail -c +513 "$dl/$db.cvd" | bb md5sum 2>/dev/null | cut -d' ' -f1)" != "$want" ]; then
+            echo "  ! ClamAV $db: damaged download (md5 differs from the CVD header) -> keeping the previous copy"; UPDATE_FAILED+=" clamav-$db"; continue
+        fi
+        stage=$(mktemp -d "$clam_dir/.new.XXXXXX" 2>/dev/null)
+        if [ -n "$stage" ] && { tail -c +513 "$dl/$db.cvd" | tar -xoz -C "$stage" 2>/dev/null; } && [ -n "$(ls "$stage" 2>/dev/null)" ]; then
+            # files inside a .cvd carry 1970 mtimes, which later makes tar and
+            # backup tools warn: stamp them with the current time
+            find "$stage" -exec touch {} + 2>/dev/null
+            if _stage_install "$stage" "$clam_dir"; then echo "  ✓ ClamAV $db unpacked"
+            else echo "  ! ClamAV $db: could not install the files"; UPDATE_FAILED+=" clamav-$db"; fi
+        else
+            echo "  ! ClamAV $db: unpacking failed -> keeping the previous copy"; UPDATE_FAILED+=" clamav-$db"
+        fi
+        [ -n "$stage" ] && rm -rf -- "${stage:?}"
+    done
+    rm -rf -- "${dl:?}"
 
     # 3. MalwareBazaar (optional; curl+jq are outside busybox, silently
     # skipped if either is missing)
@@ -2978,10 +3136,16 @@ update_signatures() {
                 -d "query=get_recent&selector=sha256&limit=30000" \
                 https://mb-api.abuse.ch/api/v1/ 2>/dev/null | \
                 jq -r '.data[]? | select(.sha256_hash) | "\(.sha256_hash)\tMalwareBazaar"' \
-                > "$sig_dir/hashes/malwarebazaar.sha256" 2>/dev/null || true
+                > "$sig_dir/hashes/.malwarebazaar.new" 2>/dev/null || true
             local cnt
-            cnt=$(wc -l < "$sig_dir/hashes/malwarebazaar.sha256" 2>/dev/null | tr -d ' ')
-            echo "  ✓ MalwareBazaar: ${cnt:-0} hashes"
+            cnt=$(grep -cE $'^[0-9a-fA-F]{64}\t' "$sig_dir/hashes/.malwarebazaar.new" 2>/dev/null)
+            if [ "${cnt:-0}" -gt 0 ]; then
+                mv -f "$sig_dir/hashes/.malwarebazaar.new" "$sig_dir/hashes/malwarebazaar.sha256"
+                echo "  ✓ MalwareBazaar: ${cnt} hashes"
+            else
+                rm -f -- "${sig_dir:?}/hashes/.malwarebazaar.new"
+                echo "  ! MalwareBazaar: query failed (network or Auth-Key) -> keeping the previous hashes"; UPDATE_FAILED+=" malwarebazaar"
+            fi
         else
             echo "  ! curl/jq not found (outside busybox) -> skipped"
         fi
@@ -2994,7 +3158,8 @@ update_signatures() {
         for repo in "https://github.com/Neo23x0/signature-base.git" "https://github.com/Yara-Rules/rules.git"; do
             local name; name=$(basename "$repo" .git)
             git -C "$yara_dir/$name" pull --quiet 2>/dev/null || \
-                git clone --depth 1 "$repo" "$yara_dir/$name" --quiet 2>/dev/null || true
+                git clone --depth 1 "$repo" "$yara_dir/$name" --quiet 2>/dev/null || \
+                { echo "  ! $name: git pull/clone failed$([ -d "$yara_dir/$name" ] && echo ' -> keeping the previous copy')"; UPDATE_FAILED+=" $name"; }
         done
     else
         echo "  ! git not found (outside busybox) -> YARA rule update skipped"
@@ -3033,7 +3198,8 @@ EOF
 # Add your SHA256 hashes (hash<TAB>name)
 EOF
 
-    echo -e "\033[1;32m[OK] Signature update finished\033[0m"
+    if [ -n "$UPDATE_FAILED" ]; then echo -e "\033[1;33m[WARN] Signature update finished, NOT updated:${UPDATE_FAILED}\033[0m"
+    else echo -e "\033[1;32m[OK] Signature update finished\033[0m"; fi
     echo "    Size: $(du -sh "$sig_dir" 2>/dev/null | cut -f1)"
     echo ""
 
@@ -3896,6 +4062,7 @@ yara_self_test() {
         echo -e "${G}[OK] YARA self-test passed${Z}"
     else
         echo -e "${R}[WARN] YARA self-test FAILED: the ruleset ($target) did not match the built-in test string -> YARA detection is NOT working${Z}"
+        SCAN_INCOMPLETE+="the YARA self-test failed; "
     fi
     rm -f "$probe"
 }
@@ -5239,7 +5406,7 @@ init_workdir() {
         esac
     done
     WORK_DIR=$(choose_work_dir "$USE_RAM" "$WORKERS") && [ -d "$WORK_DIR" ] || {
-        echo -e "${R}[FAIL] Cannot create a private work dir (mktemp -d in ${TMPDIR:-/tmp})${Z}" >&2; exit 1; }
+        echo -e "${R}[FAIL] Cannot create a private work dir (mktemp -d in ${TMPDIR:-/tmp})${Z}" >&2; exit 2; }
     WORKER_FILE="$WORK_DIR/worker.sh"
 
     if [ "$SIG_IN_RAM" = true ] && [ "$OS" = "linux" ] && [ -d /dev/shm ]; then
@@ -5269,7 +5436,7 @@ init_workdir() {
     mkdir -p "$WORK_DIR/reports" "$SIG_DIR"
     _dir_lock_hold "$WORK_DIR" 7
     _dir_lock_hold "$SIG_DIR" 6
-    # every exit path (also the "exit 1" ones after this point) drops this
+    # every exit path (also the "exit 2" ones after this point) drops this
     # run's hard-link dir; the work dir has its own cleanup paths
     trap 'case "$SIG_DIR" in */.cache/run.*) rm -rf "$SIG_DIR" 2>/dev/null ;; esac
           case "$WORK_DIR" in */av_scan_*) rm -rf "$WORK_DIR" 2>/dev/null ;; esac' EXIT
@@ -5304,6 +5471,7 @@ extract_setup_module() {
         echo 'R="" G="" Y="" C="" B="" Z=""'
         echo '[ -t 1 ] && { R="\033[0;31m"; Y="\033[1;33m"; G="\033[0;32m"; C="\033[0;36m"; B="\033[1m"; Z="\033[0m"; }'
         echo 'YARA_URL_ARG="${YARA_URL_ARG:-}"'
+        echo 'YARA_SHA256_ARG="${YARA_SHA256_ARG:-}"'
         echo 'SETUP_FORCE="${SETUP_FORCE:-false}"'
         echo 'SETUP_COMPILE_ONLY="${SETUP_COMPILE_ONLY:-false}"'
         echo 'BUSYBOX_BIN="${BUSYBOX_BIN:-}"'
@@ -6194,7 +6362,7 @@ check_deps() {
         fi
         command -v "$cmd" &>/dev/null || miss+=("$cmd")
     done
-    [ ${#miss[@]} -gt 0 ] && { echo -e "${R}[FAIL] Missing required tools (not in busybox or system): ${miss[*]}${Z}"; exit 1; }
+    [ ${#miss[@]} -gt 0 ] && { echo -e "${R}[FAIL] Missing required tools (not in busybox or system): ${miss[*]}${Z}"; exit 2; }
 }
 
 # ============================================================================
@@ -6390,6 +6558,8 @@ update_incremental_cache() {
     [ -f "$WORK_DIR/reports/pool_yara.txt" ] && [ ! -f "$WORK_DIR/reports/pool_yara.done" ] && yara_lost=true
     # files over -m that nothing opened (listed as "Not scanned"): not clean
     cat "$WORK_DIR/reports"/*.skipped 2>/dev/null | cut -f2- >> "$threat_paths"
+    # nor files YARA failed on and archives that did not open completely
+    cat "$WORK_DIR/reports"/*.unchecked 2>/dev/null | cut -f3- >> "$threat_paths"
     for pool in "$WORK_DIR/reports"/pool_*.txt; do
         [ -f "$pool" ] || continue
         [ "$yara_lost" = false ] && [ -f "${pool%.txt}.done" ] && continue
@@ -6482,7 +6652,7 @@ collect_files() {
     # Report files and their -SUID/.slow siblings (they quote matched
     # strings, so a report inside the scanned tree would "detect" itself).
     for p in "$LIVE_REPORT_FILE" "$OUTPUT_FILE"; do
-        [ -n "$p" ] && self_paths+=("$p" "$p-SUID" "$p-PERMS" "$p.slow" "$p.skipped")
+        [ -n "$p" ] && self_paths+=("$p" "$p-SUID" "$p-PERMS" "$p.slow" "$p.skipped" "$p.unchecked")
     done
 
     # User-specified extra exclusions (-X/--exclude, repeatable)
@@ -6729,6 +6899,7 @@ wait_for_workers() {
     local left pool lost=""
     left=$(cat "$WORK_DIR/reports/.yq"/*.lst 2>/dev/null | tr -cd '\0' | wc -c)
     if [ "${left:-0}" -gt 0 ]; then
+        SCAN_INCOMPLETE+="${left} file(s) never reached YARA; "
         echo -e "${R}[WARN] ${left} file(s) were queued for YARA but never scanned (the YARA consumer stopped early) — rerun, or use --yara-mode workers${Z}"
     fi
     # a worker (or the YARA consumer) that ended without finishing: its last
@@ -6738,9 +6909,10 @@ wait_for_workers() {
         [ -f "${pool%.txt}.done" ] || lost+=" $(basename "$pool" .txt)"
     done
     if [ -n "$lost" ]; then
+        SCAN_INCOMPLETE+="worker(s)${lost} stopped before finishing; "
         echo -e "${R}[WARN] Scan INCOMPLETE: worker(s)${lost} stopped before finishing (killed / out of memory?) - some files were not fully checked. Rerun the scan.${Z}"
     fi
-    tput cnorm 2>/dev/null || true
+    [ -t 1 ] && tput cnorm 2>/dev/null || true
 }
 
 # ============================================================================
@@ -6796,8 +6968,11 @@ show_progress() {
     # its slow start - loading the rules, waiting for the first files -
     # would keep the ETA too high for the whole scan)
     local ysnap_d=0 ysnap_ms="$START_MS" yrate=0 yrun=0
-    tput civis 2>/dev/null || true
-    printf '\n\n\n\n\n'
+    # The panel is for a terminal; in a cron log it is only control codes. The
+    # loop runs either way: it also enforces the RAM ceiling (see below).
+    local draw=false
+    { [ -t 1 ] || [ "${ORPHUS_PROGRESS:-}" = 1 ]; } && draw=true
+    [ "$draw" = true ] && { tput civis 2>/dev/null || true; printf '\n\n\n\n\n'; }
     while true; do
         local now elapsed_ms elapsed_s
         now=$(now_ms)
@@ -6971,6 +7146,7 @@ show_progress() {
         local efmt; efmt=$(printf '%02d:%02d' $(( elapsed_s/60 )) $(( elapsed_s%60 )))
         local tc="$G"; [ "$tt" -gt 0 ] && tc="$R"
 
+        [ "$draw" = true ] || { sleep 1; continue; }
         printf '\033[5A'
         printf '\033[K'"${B}Time     :${Z} %-8s ${C}Workers : %d/%d%s${Z}\n" "$efmt" "$active" "$WORKERS" "$ylab"
         printf '\033[K'"${B}Files    :${Z} %-8d ${tc}${B}Threats : %d${Z}%s\n" "$tf" "$tt" "$([ "$tpm" -gt 0 ] && printf '   Perms : %d' "$tpm"; [ "$tsu" -gt 0 ] && printf '   SUID : %d' "$tsu")"
@@ -7045,7 +7221,7 @@ cleanup() {
         fi
     done
     cleanup_realtime
-    tput cnorm 2>/dev/null || true
+    [ -t 1 ] && tput cnorm 2>/dev/null || true
 
     local found=0
     if [ -n "$LIVE_REPORT_FILE" ] && [ -f "$LIVE_REPORT_FILE" ]; then
@@ -7143,6 +7319,34 @@ build_report() {
  Not scanned (> -m ${MAX_SCAN_MB} MB): ${nskip} file(s), ${skipmb} MB${skiplist:+ (list: ${skiplist})}"
     fi
 
+    # Files YARA could not check (F: the scan is incomplete) and archives that
+    # did not open completely (A: only listed - a damaged or encrypted archive
+    # stays that way, it must not make every scan "incomplete" forever)
+    local ulist="" nf
+    base="${OUTPUT_FILE:-$LIVE_REPORT_FILE}"
+    [ -n "$base" ] && rm -f -- "${base:?}.unchecked" 2>/dev/null
+    nf=$(cat "$WORK_DIR/reports"/*.unchecked 2>/dev/null | bb awk -F'\t' '$1 == "F" && !($3 in s) { s[$3]; n++ } END { print n + 0 }')
+    UNCHK_ARCH=$(cat "$WORK_DIR/reports"/*.unchecked 2>/dev/null | bb awk -F'\t' '$1 == "A" && !($3 in s) { s[$3]; n++ } END { print n + 0 }')
+    if [ $(( ${nf:-0} + ${UNCHK_ARCH:-0} )) -gt 0 ]; then
+        if [ -n "$base" ]; then
+            ulist="${base}.unchecked"
+            ( set -C; cat "$WORK_DIR/reports"/*.unchecked | bb sort -u | bb awk -F'\t' '{ print ($1 == "A" ? "archive" : "file") "  " $3 "  -- " $2 }' > "$ulist" ) 2>/dev/null || ulist=""
+        fi
+        [ "${nf:-0}" -gt 0 ] && SCAN_INCOMPLETE+="${nf} file(s) not checked by YARA${ulist:+ (list: ${ulist})}; "
+        [ "${UNCHK_ARCH:-0}" -gt 0 ] && skipped_line="${skipped_line}
+ Archives not (fully) checked: ${UNCHK_ARCH}${ulist:+ (list: ${ulist})}"
+    fi
+    if [ "$QUARANTINE_ENABLED" = true ]; then
+        local ql
+        ql=$(cat "$WORK_DIR/reports"/*.qskip 2>/dev/null | bb sort -u | cut -f1 | bb sort | bb uniq -c | bb awk '{ n = $1; $1 = ""; printf "%s%d%s", (NR > 1 ? "; " : ""), n, $0 }')
+        [ -n "$ql" ] && quarantine_line="${quarantine_line}
+ Left in place (-q) : ${ql}"
+    fi
+    [ -n "$SCAN_INCOMPLETE" ] && ram_line="${ram_line}
+ Result             : SCAN INCOMPLETE - ${SCAN_INCOMPLETE%; }"
+    # findings that are only "could not be scanned" are not malware
+    TT_REAL=$(( TT - $(cat "$WORK_DIR/reports"/pool_*.txt 2>/dev/null | bb grep -cE '^THREAT:SCAN_(ABORTED|TIMEOUT)[|]') ))
+
     # Diagnostic time breakdown: these 4 numbers are SUMMED ACROSS ALL
     # WORKERS (so they can individually exceed wall-clock elapsed time when
     # running with multiple workers in parallel — that's expected, compare
@@ -7205,9 +7409,20 @@ print_report() {
                 file="${file//$'\034'/|}"
                 printf ' %b[!]%b [%b%s%b] %s %b%s%b\n' "$R" "$Z" "$Y" "$type" "$Z" "$file" "$C" "${info:-}" "$Z"
               done
+    elif [ -n "$SCAN_INCOMPLETE" ]; then
+        echo -e "${Y}${RPT}${Z}"
     else
         echo -e "${G}${RPT}${Z}"
-        echo -e "\n ${G}[OK] No threats detected [CLEAN]${Z}"
+        if [ "${UNCHK_ARCH:-0}" -gt 0 ]; then
+            echo -e "\n ${G}[OK] No threats detected in what was checked${Z}${Y}, but ${UNCHK_ARCH} archive(s) could not be (fully) opened - see the list${Z}"
+        elif [ "$YARA_CMD" = none ]; then
+            echo -e "\n ${G}[OK] No threats detected${Z}${Y} by hashes and strings - there is no YARA here, run --setup for full detection${Z}"
+        else
+            echo -e "\n ${G}[OK] No threats detected [CLEAN]${Z}"
+        fi
+    fi
+    if [ -n "$SCAN_INCOMPLETE" ]; then
+        echo -e "\n ${R}[FAIL] SCAN INCOMPLETE: ${SCAN_INCOMPLETE%; }${Z}\n        This is not a clean result: fix the cause and scan again."
     fi
     local suid_count
     suid_count=$(bb grep -c "^THREAT:SUID_SGID|" "$WORK_DIR/reports"/pool_*.txt "$WORK_DIR/reports"/anomaly_findings.txt 2>/dev/null | bb awk -F: '{s+=$2} END{print s+0}')
@@ -7455,16 +7670,33 @@ watch_inotify() {
     # Catch-up for the gap between the pre-scan snapshot and the watches
     # being in place (files created/changed during the base scan).
     kill -0 "$REALTIME_WATCH_PID" 2>/dev/null && _rt_poll_once
-    wait "$REALTIME_WATCH_PID"
+    # not a plain "wait": the worker that does the checking may die meanwhile
+    while kill -0 "$REALTIME_WATCH_PID" 2>/dev/null; do
+        _rt_worker_check
+        sleep 2
+    done
     REALTIME_WATCH_PID=""
     echo -e "${R}[FAIL] inotifywait exited — real-time watch via inotify ended:${Z}"
     grep -v -e '^Setting up watches' -e '^Watches established' "$err" >&2
     return 1
 }
 
+# The worker does the actual checking. If it is gone (OOM killer, crash) the
+# watch would go on feeding events to nobody: stop with an error instead, so
+# that systemd (Restart=on-failure) or whoever supervises it can start it anew.
+_rt_worker_check() {
+    kill -0 "$REALTIME_WORKER_PID" 2>/dev/null && return 0
+    local m="Real-time worker died (killed / out of memory?) - nothing is being checked any more, stopping with exit code 2"
+    echo -e "\n${R}[FAIL] ${m}${Z}" >&2
+    [ -n "$LIVE_REPORT_FILE" ] && [ ! -L "$LIVE_REPORT_FILE" ] && printf '[%s] [REALTIME_STOPPED] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$m" >> "$LIVE_REPORT_FILE" 2>/dev/null
+    cleanup_realtime
+    exit 2
+}
+
 watch_poll() {
     echo -e "${Y}[WARN] Real-time: polling every ${WATCH_INTERVAL}s (install inotify-tools for instant reaction)${Z}"
     while true; do
+        _rt_worker_check
         _rt_poll_once
         sleep "$WATCH_INTERVAL"
     done
@@ -7766,6 +7998,7 @@ main() {
         run_audit_main
         exit $?
     fi
+    if [ -n "$RESTORE_ARG" ]; then run_restore "$RESTORE_ARG"; exit $?; fi
     apply_low_priority
 
     # -I is implied by -w unless the person explicitly said --no-incremental
@@ -7806,7 +8039,7 @@ main() {
         # The module is a separate bash process and reads these from its
         # environment — without them --yara-url/--compile/--no-busybox/
         # -b/--busybox-url were silently ignored by --setup.
-        YARA_URL_ARG="$YARA_URL_ARG" SETUP_FORCE="$SETUP_FORCE" \
+        YARA_URL_ARG="$YARA_URL_ARG" YARA_SHA256_ARG="$YARA_SHA256_ARG" SETUP_FORCE="$SETUP_FORCE" \
         SETUP_COMPILE_ONLY="$SETUP_COMPILE_ONLY" ALLOW_BUSYBOX="$ALLOW_BUSYBOX" \
         BUSYBOX_URL_ARG="$BUSYBOX_URL_ARG" BUSYBOX_PATH_ARG="$BUSYBOX_PATH_ARG" \
         DEBUG_MODE="$DEBUG_MODE" \
@@ -7831,7 +8064,7 @@ main() {
     # --packs without -u selects the ONE pack to scan with (default: server)
     if [ "$DO_UPDATE" != true ]; then
         case "$PACKS_SPEC" in
-            *,*) echo -e "${R}[FAIL] A scan uses one pack; join items with + (e.g. --packs hosting+pe). Several packs (a,b) are for -u.${Z}" >&2; exit 1 ;;
+            *,*) echo -e "${R}[FAIL] A scan uses one pack; join items with + (e.g. --packs hosting+pe). Several packs (a,b) are for -u.${Z}" >&2; exit 2 ;;
         esac
         [ -n "$PACKS_SPEC" ] && _pack_apply "$PACKS_SPEC"
         [ "$YARA_ALL" = true ] && [ -z "$PACKS_SPEC" ] && PACK_ID="full"
@@ -7845,6 +8078,7 @@ main() {
     # update from scan): update signatures, then exit, no auto-scan.
     if [ "$DO_UPDATE" = true ]; then
         UPDATING=true   # -u builds the exact packs asked for (no superset stand-in)
+        UPDATE_FAILED=""
         update_signatures "$SIGNATURES" "$MB_KEY"
 
         # Compile right away (not a scan — no target files touched) so the
@@ -7863,18 +8097,32 @@ main() {
                 echo -e "${B}[*] ===== pack '$pk' =====${Z}"
                 [ "$first" = true ] || DO_UPDATE=false   # only the first pack invalidates the others
                 compile_signatures "$SIGNATURES" "$tmp_compile_dir"
+                [ -z "$YARAC_BIN" ] || [ -s "$tmp_compile_dir/yara/rules.yarc" ] || UPDATE_FAILED+=" pack-$pk"
                 first=false
                 rm -rf "$tmp_compile_dir"; mkdir -p "$tmp_compile_dir"
             done
             echo -e "${G}[OK] Packs in $SIGNATURES/.cache/packs/: $(ls "$SIGNATURES/.cache/packs" 2>/dev/null | tr '\n' ' ')${Z}"
         else
             compile_signatures "$SIGNATURES" "$tmp_compile_dir"
+            [ -z "$YARAC_BIN" ] || [ -s "$tmp_compile_dir/yara/rules.yarc" ] || UPDATE_FAILED+=" compile"
         fi
         rm -rf "$tmp_compile_dir"
         if [ -n "$BUNDLE_OUT" ]; then make_bundle || exit 1; fi
 
         echo -e "${C}[*] Update finished. Auto-scan after --update is disabled — run a scan as a separate command.${Z}"
+        if [ -n "$UPDATE_FAILED" ]; then
+            echo -e "${R}[FAIL] Not updated:${UPDATE_FAILED} (previous copies are still in use) -> exit code 1${Z}"
+            exit 1
+        fi
         exit 0
+    fi
+
+    if [ -z "$EXPLAIN_FILE" ] && { [ -n "$ROOT_DIR_EXPLICIT" ] || { [ "$SCAN_PROCESSES" != true ] && [ "$CHECK_KERNEL" != true ]; }; }; then
+        if [ ! -e "$ROOT_DIR" ]; then
+            echo -e "${R}[FAIL] Nothing to scan: ${ROOT_DIR} does not exist (-d)${Z}" >&2; exit 2
+        elif [ ! -r "$ROOT_DIR" ] || { [ -d "$ROOT_DIR" ] && [ ! -x "$ROOT_DIR" ]; }; then
+            echo -e "${R}[FAIL] Cannot read ${ROOT_DIR} (-d): permission denied${Z}" >&2; exit 2
+        fi
     fi
 
     init_workers
@@ -7890,7 +8138,16 @@ main() {
     case " $CLAM_GROUPS " in *" pua "*) export AV_CLAM_PUA=true ;; *) export AV_CLAM_PUA=false ;; esac
     export AV_MEDIA_FAST="$MEDIA_FAST"
     export AV_IOC_PATH_ANY_RE="$IOC_PATH_ANY_RE" AV_IOC_PATH_TMP_RE="$IOC_PATH_TMP_RE"
-    export AV_SCAN_ROOT="${OFFLINE_ROOT:-$ROOT_DIR}"
+    # Paths are also matched relative to this root (ignore_sigs lines like
+    # "[|]/usr/share/nmap/"). Never plain -d: with -d /home/u/public_html the
+    # site owner could make public_html/usr/share/nmap/x.php look like a
+    # system file. A mounted copy of a whole system is recognised by its
+    # root-owned etc/ usr/ var/, which a site user cannot create.
+    AV_SCAN_ROOT="${OFFLINE_ROOT:-}"
+    [ -z "$AV_SCAN_ROOT" ] && _is_system_root "$ROOT_DIR" && AV_SCAN_ROOT="$ROOT_DIR"
+    export AV_SCAN_ROOT
+    export AV_Q_LEVEL="$QUARANTINE_LEVEL" AV_Q_MAX="$QUARANTINE_MAX"
+    [ "$QUARANTINE_LEVEL" = all ] && QUARANTINE_SKIP_ARCHIVES=false
     if [ -n "$(_ignore_sigs_upstream_url)" ] && [ -s "${SIGNATURES}/ignore_sigs.upstream" ]; then
         export AV_IGNORE_UPSTREAM="${SIGNATURES}/ignore_sigs.upstream"
     else
@@ -7980,6 +8237,7 @@ main() {
     # the worker daemon and the FIFO cleanly).
     if [ "$REALTIME_MODE" = true ]; then
         run_realtime_watch
+        exit 2          # only returns when the watch could not start
     fi
 
     rm -rf "$WORK_DIR"
@@ -7987,6 +8245,9 @@ main() {
         "$WORK_DIR"/*) : ;;
         /dev/shm/av_sigs_*|*/.cache/run.*) rm -rf "$SIG_DIR" 2>/dev/null ;;
     esac
+    # 1 = threats found, 2 = incomplete scan or error, 0 = nothing found
+    [ "${TT_REAL:-0}" -gt 0 ] && exit 1
+    [ -n "$SCAN_INCOMPLETE" ] && exit 2
     exit 0
 }
 
@@ -8026,6 +8287,7 @@ _cleanup_active_extractions() {
         # disk untouched afterward. "-e" (exists, either type) covers both.
         [ -n "$d" ] && [ -e "$d" ] && rm -rf "$d" 2>/dev/null
     done
+    [ -n "${_SB_BB_DIR:-}" ] && rm -rf -- "${_SB_BB_DIR:?}" 2>/dev/null
     exit 143
 }
 trap _cleanup_active_extractions TERM INT
@@ -8909,20 +9171,24 @@ _bash_file_type() {
 #   - every extraction command runs under `timeout`, so a malformed/hostile
 #     archive can't hang a worker indefinitely
 # ----------------------------------------------------------------------------
+# result in $_AT (no subshell: this runs for every scanned file with -A)
+_AT=""
 _archive_type() {
+    _AT=""
     case "${1,,}" in
-        *.tar.gz|*.tgz)   echo "targz" ;;
-        *.tar.bz2|*.tbz2) echo "tarbz2" ;;
-        *.tar.xz|*.txz)   echo "tarxz" ;;
-        *.tar)            echo "tar" ;;
-        *.zip|*.jar|*.war|*.apk|*.ear) echo "zip" ;;
-        *.gz)             echo "gz" ;;
-        *.bz2)            echo "bz2" ;;
-        *.xz)             echo "xz" ;;
-        *.7z)             command -v 7z &>/dev/null && echo "7z" ;;
-        *.rar)            { command -v unrar &>/dev/null || command -v 7z &>/dev/null; } && echo "rar" ;;
+        *.tar.gz|*.tgz)   _AT="targz" ;;
+        *.tar.bz2|*.tbz2) _AT="tarbz2" ;;
+        *.tar.xz|*.txz)   _AT="tarxz" ;;
+        *.tar)            _AT="tar" ;;
+        *.zip|*.jar|*.war|*.apk|*.ear) _AT="zip" ;;
+        *.gz)             _AT="gz" ;;
+        *.bz2)            _AT="bz2" ;;
+        *.xz)             _AT="xz" ;;
+        *.7z)             command -v 7z &>/dev/null && _AT="7z" ;;
+        *.rar)            { command -v unrar &>/dev/null || command -v 7z &>/dev/null; } && _AT="rar" ;;
         *) ;;
     esac
+    return 0
 }
 
 # ----------------------------------------------------------------------------
@@ -9239,9 +9505,41 @@ _sandbox_run_simple() {
 # line if it fails.
 _SANDBOX_CHECKED=false
 declare -A _ARCH_NL_ORIG=()   # plain-named link -> newline-named member (scan_archive)
+# The busybox used for unpacking ("" = system unzip/tar/gunzip). The sandbox
+# runs it as nobody, who cannot reach /root/av/bin/busybox (/root is 0700):
+# every archive then stayed unopened, silently. So try it in the sandbox once
+# and, if needed, use a copy in a directory everybody can enter.
+_SB_BB="$BUSYBOX_BIN"; _SB_BB_DIR=""
+_sandbox_busybox() {
+    [ -n "$BUSYBOX_BIN" ] || return 0
+    local d t base
+    d=$(mktemp -d "${TMPDIR:-/tmp}/av_arch_${MAIN_SCRIPT_PID}_probe.XXXXXX" 2>/dev/null) || return 0
+    # through timeout, as the real call: started directly by setpriv it still
+    # has root's directory access and the probe would pass wrongly
+    case "$BUSYBOX_BIN" in *[[:space:]]*) ;; *)
+        if ( run_sandboxed "$d" "" timeout 10 "$BUSYBOX_BIN" true ) &>/dev/null; then rm -rf -- "${d:?}"; return 0; fi ;;
+    esac
+    _SB_BB=""
+    for base in "${TMPDIR:-/tmp}" /var/tmp /dev/shm /run; do
+        case "$base" in *[[:space:]]*) continue ;; esac
+        t=$(mktemp -d "$base/av_arch_${MAIN_SCRIPT_PID}_bb.XXXXXX" 2>/dev/null) || continue
+        if chmod 0755 "$t" && cp -- "$BUSYBOX_BIN" "$t/busybox" 2>/dev/null && chmod 0755 "$t/busybox" \
+           && ( run_sandboxed "$d" "" timeout 10 "$t/busybox" true ) &>/dev/null; then
+            _SB_BB="$t/busybox"; _SB_BB_DIR="$t"; break
+        fi
+        rm -rf -- "${t:?}"
+    done
+    rm -rf -- "${d:?}"
+    [ -n "$_SB_BB" ] || log "busybox cannot run inside the archive sandbox -- using the system unzip/tar"
+    return 0
+}
 _sandbox_resolve() {
     [ "$_SANDBOX_CHECKED" = true ] && return
     _SANDBOX_CHECKED=true
+    _sandbox_pick_mode
+    [ "$SANDBOX_MODE" = none ] || _sandbox_busybox
+}
+_sandbox_pick_mode() {
     local want="$SANDBOX_MODE" m d
     local -a cand=()
     case "$want" in
@@ -9296,24 +9594,27 @@ _archive_extract() {
     # function, so `timeout` has to wrap the REAL command being passed
     # INTO it, not run_sandboxed itself.
     local unzip_c="unzip" tar_c="tar" gunzip_c="gunzip"
-    case "$BB_APPLETS" in *" unzip "*)  unzip_c="$BUSYBOX_BIN unzip" ;; esac
-    case "$BB_APPLETS" in *" tar "*)    tar_c="$BUSYBOX_BIN tar" ;; esac
-    case "$BB_APPLETS" in *" gunzip "*) gunzip_c="$BUSYBOX_BIN gunzip" ;; esac
+    case "$BB_APPLETS" in *" unzip "*)  [ -n "$_SB_BB" ] && unzip_c="$_SB_BB unzip" ;; esac
+    case "$BB_APPLETS" in *" tar "*)    [ -n "$_SB_BB" ] && tar_c="$_SB_BB tar" ;; esac
+    case "$BB_APPLETS" in *" gunzip "*) [ -n "$_SB_BB" ] && gunzip_c="$_SB_BB gunzip" ;; esac
+    # tar -o: do not try to restore owners. In the sandbox that always fails
+    # ("Cannot change ownership"), and tar's exit code would then say
+    # "damaged" for every ordinary backup.
     case "$atype" in
-        zip)    run_sandboxed "$extract_dir" "$archive" timeout 30 $unzip_c -qq -o "$archive" -d "$extract_dir" 2>/dev/null ;;
-        tar)    run_sandboxed "$extract_dir" "$archive" timeout 30 $tar_c -xf "$archive" -C "$extract_dir" 2>/dev/null ;;
-        targz)  run_sandboxed "$extract_dir" "$archive" timeout 30 $tar_c -xzf "$archive" -C "$extract_dir" 2>/dev/null ;;
-        tarbz2) run_sandboxed "$extract_dir" "$archive" timeout 30 $tar_c -xjf "$archive" -C "$extract_dir" 2>/dev/null ;;
-        tarxz)  run_sandboxed "$extract_dir" "$archive" timeout 30 $tar_c -xJf "$archive" -C "$extract_dir" 2>/dev/null ;;
-        gz)     run_sandboxed "$extract_dir" "$archive" timeout 30 $gunzip_c -c "$archive" > "$extract_dir/$(basename "${archive%.gz}")" 2>/dev/null ;;
-        bz2)    run_sandboxed "$extract_dir" "$archive" timeout 30 bunzip2 -c "$archive" > "$extract_dir/$(basename "${archive%.bz2}")" 2>/dev/null ;;
-        xz)     run_sandboxed "$extract_dir" "$archive" timeout 30 unxz -c "$archive" > "$extract_dir/$(basename "${archive%.xz}")" 2>/dev/null ;;
-        7z)     run_sandboxed "$extract_dir" "$archive" timeout 30 7z x -y -o"$extract_dir" "$archive" &>/dev/null ;;
+        zip)    run_sandboxed "$extract_dir" "$archive" timeout "${_ARCH_TMO:-30}" $unzip_c -qq -o "$archive" -d "$extract_dir" 2>/dev/null ;;
+        tar)    run_sandboxed "$extract_dir" "$archive" timeout "${_ARCH_TMO:-30}" $tar_c -xof "$archive" -C "$extract_dir" 2>/dev/null ;;
+        targz)  run_sandboxed "$extract_dir" "$archive" timeout "${_ARCH_TMO:-30}" $tar_c -xozf "$archive" -C "$extract_dir" 2>/dev/null ;;
+        tarbz2) run_sandboxed "$extract_dir" "$archive" timeout "${_ARCH_TMO:-30}" $tar_c -xojf "$archive" -C "$extract_dir" 2>/dev/null ;;
+        tarxz)  run_sandboxed "$extract_dir" "$archive" timeout "${_ARCH_TMO:-30}" $tar_c -xoJf "$archive" -C "$extract_dir" 2>/dev/null ;;
+        gz)     run_sandboxed "$extract_dir" "$archive" timeout "${_ARCH_TMO:-30}" $gunzip_c -c "$archive" > "$extract_dir/$(basename "${archive%.gz}")" 2>/dev/null ;;
+        bz2)    run_sandboxed "$extract_dir" "$archive" timeout "${_ARCH_TMO:-30}" bunzip2 -c "$archive" > "$extract_dir/$(basename "${archive%.bz2}")" 2>/dev/null ;;
+        xz)     run_sandboxed "$extract_dir" "$archive" timeout "${_ARCH_TMO:-30}" unxz -c "$archive" > "$extract_dir/$(basename "${archive%.xz}")" 2>/dev/null ;;
+        7z)     run_sandboxed "$extract_dir" "$archive" timeout "${_ARCH_TMO:-30}" 7z x -y -o"$extract_dir" "$archive" &>/dev/null ;;
         rar)
             if command -v unrar &>/dev/null; then
-                run_sandboxed "$extract_dir" "$archive" timeout 30 unrar x -y "$archive" "$extract_dir/" &>/dev/null
+                run_sandboxed "$extract_dir" "$archive" timeout "${_ARCH_TMO:-30}" unrar x -y "$archive" "$extract_dir/" &>/dev/null
             else
-                run_sandboxed "$extract_dir" "$archive" timeout 30 7z x -y -o"$extract_dir" "$archive" &>/dev/null
+                run_sandboxed "$extract_dir" "$archive" timeout "${_ARCH_TMO:-30}" 7z x -y -o"$extract_dir" "$archive" &>/dev/null
             fi
             ;;
     esac
@@ -9419,6 +9720,30 @@ _archive_batch_hash_check() {
     done
 }
 
+# Signature strings in archive members (only when YARA does not already cover
+# them): one grep for many files, whole files - like process_heuristic_batch.
+# It used to be dd|strings|grep per member, and only over the first 512 KB.
+_archive_batch_string_check() {
+    local top_archive="$1" extract_dir="$2" cur_rel="$3"; shift 3
+    local -a valid=()
+    local m msize pat rel
+    for m in "$@"; do
+        msize=$(_stat_size "$m" 2>/dev/null) || continue
+        { [ "${msize:-0}" -eq 0 ] || [ "${msize:-0}" -gt "$MAX_SIZE" ]; } || valid+=("$m")
+    done
+    [ ${#valid[@]} -eq 0 ] && return
+    while IFS= read -r m; do
+        [ -n "$m" ] || continue
+        if _has_real_grep; then pat=$(_real_grep -F -a -i -o -f "$SIG_DIR/strings.txt" "$m" 2>/dev/null | head -1)
+        else pat=$(do_strings "$m" 6 524288 | bb grep -F -i -o -f "$SIG_DIR/strings.txt" 2>/dev/null | head -1); fi
+        [ -n "$pat" ] || continue
+        rel="${_ARCH_NL_ORIG[$m]:-$m}"; rel="${rel#$extract_dir/}"
+        [ -n "$cur_rel" ] && rel="${cur_rel}!${rel}"
+        rel="${rel//$'\n'/?}"; rel="${rel//|/?}"
+        threat "SIG_STRING_MATCH" "$top_archive" "archive_member=${rel}|pattern=${pat:0:50}"
+    done < <(if _has_real_grep; then _real_grep -F -a -i -l -f "$SIG_DIR/strings.txt" "${valid[@]}" 2>/dev/null; else printf '%s\n' "${valid[@]}"; fi)
+}
+
 # Batched YARA check across ALL members of one archive in ONE call. This is
 # the fix for the real slowdown reported: the old per-member design called
 # $YARA_CMD separately for EVERY file inside the archive, reloading/
@@ -9444,19 +9769,19 @@ _archive_batch_yara_check() {
     local yflags=(-d filename= -d filepath= -d extension= -p "${YARA_THREADS:-1}" -a "$YARA_TIMEOUT_SEC")
     case "$YARA_TARGET" in *.yarc) yflags+=(-C) ;; esac
 
-    local yara_out
+    local yara_out yrc=0
     if [ "$YARA_HAS_SCAN_LIST" = true ]; then
         local listfile
-        listfile=$(mktemp 2>/dev/null) || return
+        listfile=$(mktemp 2>/dev/null) || { _unchecked A "no temp file for YARA" "$top_archive"; return; }
         printf '%s\n' "$@" > "$listfile"
         _yslot_acq
         yara_out=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${yflags[@]}" --scan-list "$YARA_TARGET" "$listfile" 2>/dev/null)
-        _yslot_rel
+        _yslot_rel; yrc=$?
         rm -f "$listfile"
         yara_out=$(_yara_fix_names "$yara_out" "${yflags[@]}")
     else
         local tmpdir2
-        tmpdir2=$(mktemp -d 2>/dev/null) || return
+        tmpdir2=$(mktemp -d 2>/dev/null) || { _unchecked A "no temp dir for YARA" "$top_archive"; return; }
         local f
         for f in "$@"; do
             ln -sf "$f" "$tmpdir2/$(basename "$f")_$RANDOM" 2>/dev/null
@@ -9464,7 +9789,7 @@ _archive_batch_yara_check() {
         local raw
         _yslot_acq
         raw=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${yflags[@]}" -r "$YARA_TARGET" "$tmpdir2" 2>/dev/null)
-        _yslot_rel
+        _yslot_rel; yrc=$?
         raw=$(_yara_fix_names "$raw" "${yflags[@]}")
         if [ -n "$raw" ]; then
             yara_out=$(while IFS= read -r l; do
@@ -9479,6 +9804,7 @@ _archive_batch_yara_check() {
         rm -rf "$tmpdir2"
     fi
 
+    [ "$yrc" -ne 0 ] && _unchecked A "YARA did not finish on its contents (rc=$yrc$([ "$yrc" = 124 ] && echo ', timeout'))" "$top_archive"
     [ -z "$yara_out" ] && return
     local yline yrule yfile rel spat
     while IFS= read -r yline; do
@@ -9515,10 +9841,10 @@ scan_archive() {
     # "skipped" log line, so a skipped archive is never silent.
     local where="$top_archive${cur_rel:+ (member $cur_rel)}"
     local atype
-    atype=$(_archive_type "$cur")
+    _archive_type "$cur"; atype="$_AT"
     if [ -z "$atype" ]; then
         case "${cur,,}" in
-            *.7z|*.rar) log "Archive NOT scanned (7z/unrar not installed): $where" ;;
+            *.7z|*.rar) log "Archive NOT scanned (7z/unrar not installed): $where"; _unchecked A "7z/unrar not installed" "$top_archive" ;;
         esac
         return
     fi
@@ -9527,11 +9853,14 @@ scan_archive() {
     asize=$(_stat_size "$cur" 2>/dev/null) || return
     if [ "${asize:-0}" -gt $(( ARCHIVE_MAX_MB * 1024 * 1024 )) ]; then
         log "Archive NOT scanned (larger than --archive-max-mb ${ARCHIVE_MAX_MB}MB): $where"
+        _unchecked A "larger than the archive size limit (${ARCHIVE_MAX_MB} MB)" "$top_archive"
         return
     fi
+    # 30 s, plus 1 s per MB: a big backup needs longer than a plugin zip
+    local _ARCH_TMO=$(( 30 + asize / 1048576 ))
 
     local extract_dir
-    extract_dir=$(_archive_tmpdir $(( asize / 1024 / 1024 ))) || { log "Archive NOT scanned (no temp dir for extraction): $where"; return; }
+    extract_dir=$(_archive_tmpdir $(( asize / 1024 / 1024 ))) || { log "Archive NOT scanned (no temp dir for extraction): $where"; _unchecked A "no temp dir for extraction" "$top_archive"; return; }
     # Tracked so a graceful interrupt (TERM/INT — see trap near the top of
     # this worker script) can still clean this up even if the worker gets
     # killed mid-extraction, before reaching this function's own rm -rf at
@@ -9549,14 +9878,15 @@ scan_archive() {
     local stage_dir staged
     stage_dir=$(mktemp -d "${extract_dir}_in.XXXXXX" 2>/dev/null) || {
         rm -rf "$extract_dir"; _ACTIVE_EXTRACT_DIRS=("${_ACTIVE_EXTRACT_DIRS[@]:0:n_tracked}")
-        log "Archive NOT scanned (no temp dir for staging copy): $where"; return; }
+        log "Archive NOT scanned (no temp dir for staging copy): $where"; _unchecked A "no temp dir for extraction" "$top_archive"; return; }
     _ACTIVE_EXTRACT_DIRS+=("$stage_dir")
     staged="$stage_dir/${cur##*/}"
-    timeout 30 cp -P -- "$cur" "$staged" 2>/dev/null
+    timeout "$_ARCH_TMO" cp -P -- "$cur" "$staged" 2>/dev/null
     if [ -L "$staged" ] || [ ! -f "$staged" ] || \
        [ "$(_stat_size "$staged" 2>/dev/null || echo 0)" -gt $(( ARCHIVE_MAX_MB * 1024 * 1024 )) ]; then
         rm -rf "$extract_dir" "$stage_dir"; _ACTIVE_EXTRACT_DIRS=("${_ACTIVE_EXTRACT_DIRS[@]:0:n_tracked}")
         log "Archive NOT scanned (not a regular file / unreadable / too big when copied): $where"
+        [ -f "$cur" ] && _unchecked A "could not be copied for unpacking (disk full? unreadable?)" "$top_archive"
         return
     fi
     chmod 0400 "$staged" 2>/dev/null
@@ -9611,7 +9941,19 @@ scan_archive() {
         sleep 1
     done
     wait "$extract_pid" 2>/dev/null
+    local xrc=$?
     rm -rf "$stage_dir"
+    # Whatever came out is still scanned below, but say that it is not all.
+    # (unzip's 1 is only a warning; busybox unzip uses 1 for real errors.)
+    if [ "$bomb_killed" = false ] && [ "$xrc" -ne 0 ]; then
+        case "$atype:$xrc:${_SB_BB:+$BB_APPLETS}" in
+            zip:1:*" unzip "*) _unchecked A "damaged or encrypted: unpacking failed (rc=1)${cur_rel:+, inside: $cur_rel}" "$top_archive" ;;
+            zip:1:*) ;;
+            *:12[67]:*) _unchecked A "the unpacking program could not be started (rc=$xrc)" "$top_archive" ;;
+            *:124:*) _unchecked A "unpacking took longer than ${_ARCH_TMO} s${cur_rel:+, inside: $cur_rel}" "$top_archive" ;;
+            *) _unchecked A "damaged or encrypted: unpacking failed (rc=$xrc)${cur_rel:+, inside: $cur_rel}" "$top_archive" ;;
+        esac
+    fi
 
     extracted_kb=$(du -sk "$extract_dir" 2>/dev/null | awk '{print $1}')
     if [ "$bomb_killed" = true ]; then
@@ -9628,6 +9970,7 @@ scan_archive() {
         log "Archive extraction ABORTED mid-extraction (exceeded ${ARCHIVE_MAX_EXTRACT_MB}MB decompressed cap -- possible decompression bomb): $top_archive"
     elif [ -n "$extracted_kb" ] && [ "$extracted_kb" -gt $(( ARCHIVE_MAX_EXTRACT_MB * 1024 )) ]; then
         log "Archive extraction exceeded ${ARCHIVE_MAX_EXTRACT_MB}MB cap, scan may be incomplete: $top_archive"
+        _unchecked A "unpacked size over the limit (${ARCHIVE_MAX_EXTRACT_MB} MB)" "$top_archive"
     fi
 
     local -a members=()
@@ -9636,6 +9979,7 @@ scan_archive() {
         n=$(( n + 1 ))
         if [ "$n" -gt "$ARCHIVE_MAX_FILES" ]; then
             log "Archive partly scanned (only first ${ARCHIVE_MAX_FILES} members, --archive-max-files): $where"
+            _unchecked A "only the first ${ARCHIVE_MAX_FILES} files inside were checked" "$top_archive"
             break
         fi
         members+=("$inner")
@@ -9663,11 +10007,15 @@ scan_archive() {
     done
 
     if [ ${#members[@]} -gt 0 ]; then
-        [ ${#checked[@]} -gt 0 ] && _archive_batch_hash_check "$top_archive" "$extract_dir" "$cur_rel" "${checked[@]}"
+        # in slices: thousands of long names do not fit one command line
+        local _ci
+        for (( _ci = 0; _ci < ${#checked[@]}; _ci += 400 )); do
+            _archive_batch_hash_check "$top_archive" "$extract_dir" "$cur_rel" "${checked[@]:_ci:400}"
+            [ "$HAS_STRINGS" = true ] && _archive_batch_string_check "$top_archive" "$extract_dir" "$cur_rel" "${checked[@]:_ci:400}"
+        done
         [ "$HAS_YARA" = true ] && [ ${#checked[@]} -gt 0 ] && _archive_batch_yara_check "$top_archive" "$extract_dir" "$cur_rel" "${checked[@]}"
 
-        # Strings + nested-archive recursion stay per-member: grep -F is
-        # cheap enough not to need batching, and nested archives are rare.
+        # nested archives, one by one (they are rare)
         local m rel msize
         for m in "${members[@]}"; do
             msize=$(_stat_size "$m" 2>/dev/null) || continue
@@ -9676,20 +10024,17 @@ scan_archive() {
             [ -n "$cur_rel" ] && rel="${cur_rel}!${rel}"
             rel="${rel//$'\n'/?}"; rel="${rel//|/?}"
 
-            if [ "$HAS_STRINGS" = true ]; then
-                local sm
-                sm=$(do_strings "$m" 6 524288 | bb grep -F -i -f "$SIG_DIR/strings.txt" 2>/dev/null | head -1)
-                [ -n "$sm" ] && threat "SIG_STRING_MATCH" "$top_archive" "archive_member=${rel}|pattern=${sm:0:50}"
-            fi
-
             if [ "$ARCHIVE_DEPTH_CUR" -lt "$ARCHIVE_MAX_DEPTH" ]; then
                 local atype2
-                atype2=$(_archive_type "$m")
+                _archive_type "$m"; atype2="$_AT"
                 if [ -n "$atype2" ]; then
                     ARCHIVE_DEPTH_CUR=$(( ARCHIVE_DEPTH_CUR + 1 ))
                     scan_archive "$top_archive" "$m" "$rel"
                     ARCHIVE_DEPTH_CUR=$(( ARCHIVE_DEPTH_CUR - 1 ))
                 fi
+            else
+                _archive_type "$m"
+                [ -n "$_AT" ] && _unchecked A "archives nested deeper than ${ARCHIVE_MAX_DEPTH} were not opened" "$top_archive"
             fi
         done
     fi
@@ -9744,6 +10089,17 @@ _safe_append() {
     [ -n "$1" ] || return 0
     [ -L "$1" ] && return 0
     printf '%s\n' "$2" >> "$1" 2>/dev/null
+}
+# Something was NOT checked: "F" = a file (the scan is then incomplete),
+# "A" = an archive that did not open completely (listed in the report).
+_unchecked() {   # F|A, reason, path...
+    local k="$1" why="${2//[$'\001'-$'\037'$'\177']/ }" f; shift 2
+    for f in "$@"; do
+        f="${MEDIA_MAP[$f]:-$f}"
+        printf '%s\t%s\t%s\n' "$k" "$why" "${f//$'\n'/?}" >> "$REPORT_DIR/$WORKER_ID.unchecked"
+        [ "$WORKER_ID" = rt ] && _safe_append "$LIVE_REPORT_FILE" "$(printf '[%s] [NOT_CHECKED] %s %s' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "${f//[$'\001'-$'\037'$'\177']/?}" "$why")"
+    done
+    return 0
 }
 log() { local m="$*"; printf '[%s] %s\n' "$WORKER_ID" "${m//[$'\001'-$'\037'$'\177']/?}" >> "$REPORT"; }
 
@@ -9863,11 +10219,24 @@ threat() {
     [ -n "$QUARANTINE_DIR" ] || return 0
     [ "$_perm" = true ] && return 0   # wrong mode is not malware: fix it, don't move it
     [ "$_suid" = true ] && { log "QUARANTINE_SKIPPED (SUID/SGID binary, report only): $file"; return 0; }
+    # Only signature hits are moved, see QUARANTINE_LEVEL in the main script
+    case "$type" in
+        SCAN_*) _q_skip "not a finding, only not scanned" "$file"; return 0 ;;
+        KNOWN_MALWARE|KNOWN_MALWARE_SECTION|KNOWN_B64_PAYLOAD) ;;
+        YARA_MATCH|SIG_STRING_MATCH|HEX_SIG_MATCH)
+            [ "${AV_Q_LEVEL:-match}" = exact ] && { _q_skip "no exact hash match" "$file"; return 0; } ;;
+        *)  [ "${AV_Q_LEVEL:-match}" = all ] || { _q_skip "heuristic finding" "$file"; return 0; } ;;
+    esac
     if [ "$QUARANTINE_SKIP_ARCHIVES" = "true" ]; then
-        case "$info" in
-            archive_member=*) log "QUARANTINE_SKIPPED (archive container, --no-quarantine-archives): $file"; return 0 ;;
+        # the archive is somebody's whole backup, not just the one bad member
+        case "$info" in archive_member=*) _q_skip "hit inside an archive" "$file"; return 0 ;; esac
+        # a .tar or a stored .zip shows its contents to YARA even without -A
+        case "$type" in KNOWN_MALWARE*) ;; *)
+            _archive_type "$file"
+            [ -n "$_AT" ] && { _q_skip "hit inside an archive" "$file"; return 0; } ;;
         esac
     fi
+    _q_system_path "$file" && { _q_skip "system path" "$file"; return 0; }
     quarantine_file "$file" "$type"
 }
 
@@ -9888,6 +10257,38 @@ progress() {
 # ----------------------------------------------------------------------------
 # MODULE: quarantine
 # ----------------------------------------------------------------------------
+_q_skip() {   # reason, path: reported but left where it is
+    log "QUARANTINE_SKIPPED ($1): $2"
+    printf '%s\t%s\n' "$1" "${2//$'\n'/?}" >> "$REPORT_DIR/$WORKER_ID.qskip"
+}
+# Moving a file out of these can stop the server; look at it by hand.
+_q_system_path() {
+    local f="$1" r="${AV_SCAN_ROOT:-}"
+    r="${r%/}"; [ -n "$r" ] && case "$f" in "$r"/*) f="${f#"$r"}" ;; esac
+    case "$f" in
+        /bin/*|/sbin/*|/lib/*|/lib32/*|/lib64/*|/libx32/*|/usr/*|/etc/*|/boot/*|/var/lib/*|/var/spool/*|/var/mail/*|/proc/*|/sys/*) return 0 ;;
+    esac
+    return 1
+}
+# --quarantine-max: one counter for all workers (mkdir is atomic); the watch
+# has its own, per hour, so it neither runs dry nor runs wild.
+_Q_NEXT=1; _Q_HOUR=""; _Q_N=0
+_q_take_slot() {
+    local max="${AV_Q_MAX:-100}" h
+    [ "$max" -gt 0 ] 2>/dev/null || return 0
+    if [ "$WORKER_ID" = rt ]; then
+        h=$(( $(date +%s) / 3600 )); [ "$h" = "$_Q_HOUR" ] || { _Q_HOUR=$h; _Q_N=0; }
+        [ "$_Q_N" -lt "$max" ] || return 1
+        _Q_N=$(( _Q_N + 1 )); return 0
+    fi
+    mkdir -p "$REPORT_DIR/.qslots" 2>/dev/null
+    while [ "$_Q_NEXT" -le "$max" ]; do
+        mkdir "$REPORT_DIR/.qslots/$_Q_NEXT" 2>/dev/null && { _Q_NEXT=$(( _Q_NEXT + 1 )); return 0; }
+        _Q_NEXT=$(( _Q_NEXT + 1 ))
+    done
+    return 1
+}
+declare -A _Q_DRY=()
 quarantine_file() {
     local src="$1" type="${2:-UNKNOWN}"
     [ -n "$QUARANTINE_DIR" ] || return 0
@@ -9899,7 +10300,10 @@ quarantine_file() {
     # otherwise move a batch of legitimate site files before a person
     # notices. Dry-run lets someone validate a rule/signature change is
     # safe before ever letting it actually move anything.
+    [ -n "${_Q_DRY[$src]:-}" ] && return 0   # dry run: this file was counted already
+    _q_take_slot || { _q_skip "over the limit of ${AV_Q_MAX} files (--quarantine-max; one signature hitting everything?)" "$src"; return 0; }
     if [ "$QUARANTINE_DRY_RUN" = "true" ]; then
+        _Q_DRY["$src"]=1
         log "QUARANTINE_DRY_RUN (would move): $src ($type)"
         return 0
     fi
@@ -9907,14 +10311,18 @@ quarantine_file() {
     mkdir -p "$QUARANTINE_DIR" 2>/dev/null
     chmod 700 "$QUARANTINE_DIR" 2>/dev/null
 
-    # Quarantine filename = sha256(original path) + original basename —
+    # Quarantine filename = sha256(original path) + time + original basename:
     # unique even for same-name files from different directories, without
-    # recreating the original directory tree inside quarantine.
-    local path_hash qfile ts
+    # recreating the original directory tree inside quarantine, and a second
+    # file from the same path does not overwrite the first. The basename is
+    # cut: with the prefix a long one exceeds the 255-byte limit of a name.
+    local path_hash qfile ts qb qn=0 meta sum
     ts=$(date +%s)
     path_hash=$(printf '%s' "$src" | bb sha256sum 2>/dev/null | bb grep -oE '[0-9a-f]{64}' | head -1)
     [ -z "$path_hash" ] && path_hash="$(date +%s%N)_$$"
-    qfile="${QUARANTINE_DIR}/${path_hash}_$(basename -- "$src")"
+    qb="${src##*/}"; qb="${qb: -150}"; [ -n "$qb" ] || qb="${src##*/}"
+    qfile="${QUARANTINE_DIR}/${path_hash}_${ts}_${qb}"
+    while [ -e "$qfile" ]; do qn=$(( qn + 1 )); qfile="${QUARANTINE_DIR}/${path_hash}_${ts}.${qn}_${qb}"; done
 
     # The file was read some time ago (a YARA batch reports when the whole
     # batch is done). If a directory on the way was swapped for a symlink
@@ -9934,11 +10342,15 @@ quarantine_file() {
         fi
         return 0
     fi
+    # owner and mode survive the mv: read them from the moved file itself
+    meta=$(stat -c '%u %g %a' "$qfile" 2>/dev/null || stat -f '%u %g %Lp' "$qfile" 2>/dev/null)
+    chown "$(id -u):$(id -g)" "$qfile" 2>/dev/null
     chmod "$QUARANTINE_PERM" "$qfile" 2>/dev/null
-    # Manifest for restore: original_path <TAB> quarantined_file <TAB>
-    # threat_type <TAB> unix_time. Restore = mv "$qfile" "$src" (check first
-    # that the original directory is still what you expect, not a symlink).
-    _safe_append "${QUARANTINE_DIR}/manifest.tsv" "$(printf '%s\t%s\t%s\t%s' "$src" "$qfile" "$type" "$ts")"
+    sum=$(_sha256_stdin < "$qfile" | grep -oE '[0-9a-f]{64}' | head -1)
+    # Manifest for --restore: original_path, quarantined_file, threat_type,
+    # unix_time, uid, gid, mode, sha256 (TAB separated).
+    set -- $meta
+    _safe_append "${QUARANTINE_DIR}/manifest.tsv" "$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$src" "$qfile" "$type" "$ts" "${1:-}" "${2:-}" "${3:-}" "$sum")"
     log "QUARANTINED: $src -> $qfile ($type)"
 }
 
@@ -10057,6 +10469,7 @@ _yara_bisect_slow_batch() {
             # killed again, now on its own: this file is the one that needs
             # more memory than the ceiling allows. Report it, don't hide it.
             threat "SCAN_ABORTED" "${MEDIA_MAP[$f]:-$f}" "yara killed (rc=${frc}) by the RAM ceiling (--max-ram) or the OOM killer|note=file was NOT scanned"
+            _unchecked F "yara killed (rc=${frc}): RAM ceiling or OOM killer" "$f"
             continue
         fi
         if [ $(( (t1 - t0) / 1000 )) -ge "$short_timeout" ]; then
@@ -10066,8 +10479,10 @@ _yara_bisect_slow_batch() {
             # minified line — but worth the person's attention either way)
             # and move on instead of hanging the whole scan on it.
             threat "SCAN_TIMEOUT" "${MEDIA_MAP[$f]:-$f}" "yara_timeout_sec=${short_timeout}|note=file took too long to scan, skipped"
+            _unchecked F "yara timeout (${short_timeout} s)" "$f"
             continue
         fi
+        [ "$frc" -ne 0 ] && [ -f "$f" ] && _unchecked F "yara failed (rc=${frc})" "$f"
         [ -z "$out" ] && continue
         # every matching rule, like the batch path (was: only the first one)
         local yrule yfile spat yl
@@ -10195,7 +10610,7 @@ process_yara_batch() {
     [ $# -eq 0 ] || [ "$HAS_YARA" = false ] || [ "$YARA_CMD" = "none" ] && return
     _ram_gate
 
-    local yara_out yrc yara_flags=(-d filename= -d filepath= -d extension= -p "${YARA_THREADS:-1}" -a "$YARA_TIMEOUT_SEC")
+    local yara_out yrc errfile="" yerr="" yara_flags=(-d filename= -d filepath= -d extension= -p "${YARA_THREADS:-1}" -a "$YARA_TIMEOUT_SEC")
     # A compiled ruleset (.yarc) MUST be loaded with -C, or yara tries to
     # parse the binary as rule *source* and fails outright.
     case "$YARA_TARGET" in
@@ -10211,8 +10626,8 @@ process_yara_batch() {
         # end-to-end than the symlink-directory fallback below, since it
         # skips one filesystem syscall (symlink create) per file.
         local listfile
-        listfile=$(mktemp 2>/dev/null) || return
-        printf '%s\n' "$@" > "$listfile"
+        listfile=$(mktemp 2>/dev/null) && errfile=$(mktemp 2>/dev/null) && printf '%s\n' "$@" > "$listfile" || {
+            rm -f "${listfile:-}"; _unchecked F "no temp file for YARA (disk full?)" "$@"; return; }
         local t0; t0=$(_now_ms)
         # FIX (real bug reported — "goes into infinity"): yara's own -a
         # flag was measured NOT reliably capping --scan-list duration (a
@@ -10224,11 +10639,12 @@ process_yara_batch() {
         # SIGKILL at the OS level) as a HARD guarantee that doesn't depend
         # on yara's internal timeout logic working correctly at all.
         _yslot_acq
-        yara_out=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${yara_flags[@]}" --scan-list "$YARA_TARGET" "$listfile" 2>/dev/null)
+        yara_out=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${yara_flags[@]}" --scan-list "$YARA_TARGET" "$listfile" 2>"$errfile")
         _yslot_rel
         yrc=$?
         local t1; t1=$(_now_ms)
-        rm -f "$listfile"
+        yerr=$(head -c 65536 "$errfile" 2>/dev/null | tr -d '\000')
+        rm -f "$listfile" "$errfile"
         yara_out=$(_yara_fix_names "$yara_out" "${yara_flags[@]}")
 
         # yara died from a signal (>= 128; a plain timeout is 124): killed by
@@ -10254,12 +10670,25 @@ process_yara_batch() {
             _yara_bisect_slow_batch "$@"
             return
         fi
+        # any other error code: yara did not do its job (rules not readable,
+        # crash...). No output then means "not checked", not "clean".
+        if [ "$yrc" -ne 0 ]; then
+            _unchecked F "yara failed (rc=$yrc): ${yerr%%$'\n'*}" "$@"
+        else
+            # single files it could not read; ones deleted meanwhile are fine
+            local _el _ep
+            while IFS= read -r _el; do
+                case "$_el" in "error scanning /"*) ;; *) continue ;; esac
+                _ep="${_el#error scanning }"; _ep="${_ep%: *}"
+                [ -f "$_ep" ] && _unchecked F "yara: ${_el##*: }" "$_ep"
+            done <<< "$yerr"
+        fi
     else
         # Fallback for older yara builds without --scan-list: the CLI only
         # accepts ONE scan target (a file, or a directory with -r), so
         # symlink the whole batch into a throwaway directory and scan that.
         local tmpdir
-        tmpdir=$(mktemp -d 2>/dev/null) || return
+        tmpdir=$(mktemp -d 2>/dev/null) || { _unchecked F "no temp dir for YARA (disk full?)" "$@"; return; }
         local f
         for f in "$@"; do
             ln -sf "$f" "$tmpdir/$(bb basename "$f" 2>/dev/null || basename "$f")_$RANDOM" 2>/dev/null
@@ -10267,6 +10696,9 @@ process_yara_batch() {
         _yslot_acq
         yara_out=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${yara_flags[@]}" -r "$YARA_TARGET" "$tmpdir" 2>/dev/null)
         _yslot_rel
+        yrc=$?
+        [ "$yrc" -ge 124 ] && { rm -rf "$tmpdir"; _yara_bisect_slow_batch "$@"; return; }
+        [ "$yrc" -ne 0 ] && _unchecked F "yara failed (rc=$yrc)" "$@"
         yara_out=$(_yara_fix_names "$yara_out" "${yara_flags[@]}")
         # Symlink names don't map back to real paths 1:1 in this fallback
         # path (RANDOM-suffixed to avoid collisions) — resolve via readlink.
@@ -10447,7 +10879,7 @@ _check_b64_payload() {
             case "$YARA_TARGET" in *.yarc) yara_flags3+=(-C) ;; esac
             _yslot_acq
             yhit=$(timeout $(( YARA_TIMEOUT_SEC + 3 )) $YARA_CMD "${yara_flags3[@]}" "$YARA_TARGET" "$b64tmp" 2>/dev/null)
-            _yslot_rel
+            _yslot_rel || _unchecked F "yara failed on a decoded base64 block" "$file"
             yhit=$(_yara_fix_names "$yhit" "${yara_flags3[@]}" | head -1 | awk '{print $1}')
             [ -n "$yhit" ] && threat "SUSPICIOUS_B64_PAYLOAD" "$file" "decoded=${dtype}|yara=${yhit}|b64=${chunk:0:20}..."
         else
@@ -11016,6 +11448,7 @@ finalize_worker() {
     printf 'TIMING_HASH_MS:%d\nTIMING_YARA_MS:%d\nTIMING_HEUR_MS:%d\nTIMING_PE_MS:%d\n' "$T_HASH_MS" "$T_YARA_MS" "$T_HEUR_MS" "$T_PE_MS" >> "$REPORT"
     log "Completed - files: $FILES_SCANNED, threats: $THREATS_FOUND, suppressed: $SUPPRESSED_FOUND"
     rm -f "$_IGNORE_SIGS_FILTERED" "$_GENERIC_OBFUSCATION_FILTERED" "$_KNOWN_VENDOR_OBFUSCATION_FILTERED" 2>/dev/null
+    [ -n "$_SB_BB_DIR" ] && rm -rf -- "${_SB_BB_DIR:?}" 2>/dev/null
     touch "${REPORT_DIR}/${WORKER_ID}.done"
 }
 

@@ -134,10 +134,12 @@ def deb_packages(mirror, suite, component="main", arch="amd64"):
 
 
 DEB_FAMILIES = {
-    "ubuntu": dict(mirror="http://archive.ubuntu.com/ubuntu", security="http://archive.ubuntu.com/ubuntu",
+    # https only: the lists decide which kernels count as genuine, and nothing
+    # here checks the archive signature (archive.ubuntu.com itself has no https)
+    "ubuntu": dict(mirror="https://mirrors.edge.kernel.org/ubuntu", security="https://mirrors.edge.kernel.org/ubuntu",
                    suites=["focal", "focal-updates", "focal-security", "jammy", "jammy-updates", "jammy-security",
                            "noble", "noble-updates", "noble-security"]),
-    "debian": dict(mirror="http://deb.debian.org/debian", security="http://security.debian.org/debian-security",
+    "debian": dict(mirror="https://deb.debian.org/debian", security="https://deb.debian.org/debian-security",
                    suites=["bullseye", "bullseye-updates", "bullseye-security", "bookworm", "bookworm-updates",
                            "bookworm-security", "trixie", "trixie-updates", "trixie-security"]),
 }
