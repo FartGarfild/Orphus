@@ -48,6 +48,10 @@
 #                                  sandboxes); unpacks once, -u works there
 #                          A .run unpacks next to itself (orphus.run ->
 #                          orphus.d/), or: ./orphus.run --extract-to DIR ...
+#   --bundle-sign KEY       With --bundle: also write FILE.asc, a GPG signature
+#                          made with your secret KEY (id, fingerprint, mail).
+#                          Check on the server BEFORE running the file:
+#                            gpg --verify FILE.asc FILE
 #   --bundle-sources        With --bundle: also the signature SOURCES, so the
 #                          next -u there only fetches what changed (bigger).
 #   -r, --max-ram MB|auto   Max RAM limit in megabytes (default: auto). "auto":
@@ -736,6 +740,7 @@ EXCLUDE_PATHS=()        # -X/--exclude PATH (repeatable): extra paths/dirs
 DO_UPDATE=false
 BUNDLE_OUT=""           # --bundle FILE: ready-to-run archive (see make_bundle)
 BUNDLE_SOURCES=false    # --bundle-sources: also the signature sources
+BUNDLE_SIGN=""          # --bundle-sign KEY (GPG key id / fingerprint / mail)
 BUNDLE_KIND=auto        # --bundle-kind auto|sqfs|tgz (only for a .run)
 USE_RAM=true
 ARCHIVE_USE_RAM=true   # captured separately from USE_RAM — see comment
@@ -2140,12 +2145,13 @@ parse_args() {
             --archive-max-mb|--archive-ram-max-mb|--archive-max-extract-mb|--archive-max-depth|--archive-max-files|\
             --yara-timeout|--yara-rules|--sandbox-mode|--offline-root|--audit-since|--long-time-threshold|\
             -b|--busybox|--busybox-url|--busybox-sha256|--yara-url|--yara-sha256|--restore|--quarantine-max|--mb-key|--quarantine-dir|--quarantine-perm|--incremental-cache|\
-            --watch-interval|--max-hex-patterns|--batch-size|--heur-batch-size|--pe-batch-size|--yara-engine|--yara-mode|--yara-threads|--packs|--bundle|--bundle-kind)
+            --watch-interval|--max-hex-patterns|--batch-size|--heur-batch-size|--pe-batch-size|--yara-engine|--yara-mode|--yara-threads|--packs|--bundle-sign|--bundle|--bundle-kind)
                 [ $# -ge 2 ] || { echo "[FAIL] $1 needs a value" >&2; exit 2; } ;;
         esac
         case "$1" in
             -u|--update)     DO_UPDATE=true; shift ;;
             --bundle)        BUNDLE_OUT="$2"; shift 2 ;;
+            --bundle-sign)   BUNDLE_SIGN="$2"; shift 2 ;;
             --bundle-sources) BUNDLE_SOURCES=true; shift ;;
             --bundle-kind)
                 case "${2:-}" in
@@ -7786,7 +7792,53 @@ run_realtime_watch() {
 # glibc / libcrypto) - av.sh then says so and uses the system yara, which
 # may not read rules.yarc of another YARA version. BUNDLE.txt in the
 # archive records where it was built.
+# --bundle-sign KEY: a detached GPG signature FILE.asc next to the bundle.
+# Detached on purpose: whoever changes a .run can also change any check that
+# is inside it (its own checksum only finds damage), so the signature has to
+# be verified from outside, with a public key that came another way.
+# _bundle_sign_check runs first, before a long -u: a wrong key fails at once.
+BUNDLE_FPR=""; BUNDLE_DONE=""
+_bundle_sign_check() {
+    [ -n "$BUNDLE_SIGN" ] || return 0
+    [ -n "$BUNDLE_OUT" ] || { echo -e "${R}[FAIL] --bundle-sign works together with --bundle FILE${Z}" >&2; return 1; }
+    command -v gpg &>/dev/null || { echo -e "${R}[FAIL] --bundle-sign: gpg not found (apt install gnupg / dnf install gnupg2)${Z}" >&2; return 1; }
+    local l
+    l=$(gpg --batch --with-colons --list-secret-keys -- "$BUNDLE_SIGN" 2>/dev/null)
+    case "$(grep -c '^sec:' <<< "$l")" in
+        1) ;;
+        0) echo -e "${R}[FAIL] --bundle-sign: no secret key '$BUNDLE_SIGN' in the keyring of $(id -un) (see: gpg --list-secret-keys; make one: gpg --quick-generate-key 'Name <mail>')${Z}" >&2; return 1 ;;
+        *) echo -e "${R}[FAIL] --bundle-sign: '$BUNDLE_SIGN' fits several secret keys, give the full fingerprint${Z}" >&2; return 1 ;;
+    esac
+    BUNDLE_FPR=$(awk -F: '$1 == "fpr" { print $10; exit }' <<< "$l")
+    [ -n "$BUNDLE_FPR" ]
+}
+_bundle_sign() {   # $1 = the finished bundle
+    local f="$1" n="${1##*/}" st tmp
+    tmp=$(mktemp "$f.asc.XXXXXX" 2>/dev/null) || { echo -e "${R}[FAIL] --bundle-sign: cannot write next to $f${Z}" >&2; return 1; }
+    [ -t 0 ] && { GPG_TTY=$(tty); export GPG_TTY; }      # for the passphrase prompt
+    if gpg --yes --armor --local-user "$BUNDLE_FPR" --output "$tmp" --detach-sign -- "$f"; then
+        st=$(gpg --batch --status-fd 1 --verify "$tmp" "$f" 2>/dev/null)
+        # VALIDSIG ends with the PRIMARY key's fingerprint
+        if grep -q "^\[GNUPG:\] VALIDSIG .*${BUNDLE_FPR}\$" <<< "$st" && chmod 644 "$tmp" && mv -f "$tmp" "$f.asc"; then
+            echo -e "${G}[OK] Signed: $f.asc (key ${BUNDLE_FPR})${Z}"
+            echo "    Public key, give it out once and by another way than the bundle:  gpg --armor --export ${BUNDLE_FPR} > orphus-key.asc"
+            echo "    On the server, once:         gpg --import orphus-key.asc"
+            echo "    Before each new bundle:      gpg --verify $n.asc $n    (must say: Good signature, and this fingerprint)"
+            return 0
+        fi
+    fi
+    rm -f -- "${tmp:?}"
+    echo -e "${R}[FAIL] --bundle-sign: signing failed, $f is there but NOT signed${Z}" >&2
+    return 1
+}
 make_bundle() {
+    BUNDLE_DONE=""
+    _make_bundle || return 1
+    if [ -n "$BUNDLE_SIGN" ]; then _bundle_sign "$BUNDLE_DONE"; return; fi
+    [ -e "$BUNDLE_DONE.asc" ] && echo -e "${Y}[WARN] $BUNDLE_DONE.asc is the signature of an older build and does not fit this file (sign again with --bundle-sign KEY)${Z}"
+    return 0
+}
+_make_bundle() {
     local out="$BUNDLE_OUT" sig="$SIGNATURES" cdir="$SIGNATURES/.cache" st list n p
     if [ ! -f "$cdir/.compiled" ] || [ -z "$(ls -d "$cdir/packs"/*/ 2>/dev/null)" ]; then
         echo -e "${R}[FAIL] --bundle: no compiled signatures in $cdir - run ./av.sh -u first (or add -u)${Z}" >&2; return 1
@@ -7903,7 +7955,7 @@ make_bundle() {
                 rm -rf "$st"
                 echo -e "${G}[OK] One-file scanner: $out ($(du -h "$out" 2>/dev/null | cut -f1), $([ $kind = sqfs ] && echo 'squashfs: runs mounted, nothing unpacked' || { [ "$BUNDLE_KIND" = tgz ] && echo 'tar.gz: unpacks once, no root needed'; } || echo 'tar.gz: unpacks once (install squashfs-tools here for the no-unpack kind, or pick one with --bundle-kind)'))${Z}"
                 echo -e "    Copy it anywhere and run: ./${out##*/} -d /path   (if it unpacks: next to itself, or --extract-to DIR)"
-                return 0
+                BUNDLE_DONE="$out"; return 0
             fi
         fi
         rm -rf "$st" "$out.tmp.$$"
@@ -7914,7 +7966,7 @@ make_bundle() {
         rm -rf "$st"
         echo -e "${G}[OK] Bundle: $out ($(du -h "$out" 2>/dev/null | cut -f1), sha256 $(sha256sum "$out" 2>/dev/null | cut -c1-64))${Z}"
         echo -e "    On the server: tar xzf ${out##*/} && ./orphus/av.sh -d /path"
-        return 0
+        BUNDLE_DONE="$out"; return 0
     fi
     rm -rf "$st" "$out.tmp.$$"
     echo -e "${R}[FAIL] --bundle: tar failed${Z}" >&2
@@ -8106,6 +8158,7 @@ main() {
         [ "$YARA_ALL" = true ] && [ -z "$PACKS_SPEC" ] && PACK_ID="full"
     fi
 
+    _bundle_sign_check || exit 2
     if [ -n "$BUNDLE_OUT" ] && [ "$DO_UPDATE" != true ]; then
         make_bundle; exit $?
     fi

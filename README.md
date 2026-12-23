@@ -170,6 +170,16 @@ GPL v2 (повний текст — `LICENSE`). Код вільний і зал�
 
 Без `--bundle-kind` (`auto`) береться squashfs, якщо є `mksquashfs`, інакше tar.gz.
 
+### Підпис бандла
+
+```bash
+gpg --quick-generate-key 'Orphus release <you@example.com>'    # один раз
+./av.sh --bundle orphus.run --bundle-sign you@example.com       # orphus.run + orphus.run.asc
+gpg --armor --export you@example.com > orphus-key.asc            # відкритий ключ для серверів
+```
+
+На сервері: один раз `gpg --import orphus-key.asc`, а перед запуском кожного нового файлу `gpg --verify orphus.run.asc orphus.run`. Має бути `Good signature` і ваш відбиток ключа. Сума всередині `.run` ловить лише пошкодження: хто підмінить файл, підмінить і її. Тому ключ передавайте окремо від `.run`, а секретний ключ не тримайте на серверах клієнтів.
+
 Якщо `.run` розпаковується, то за замовчуванням поруч із собою: `orphus.run` → `orphus.d/`. Інше місце: `./orphus.run --extract-to /шлях ...` (тека створюється сама, разом з усіма проміжними) або `ORPHUS_HOME=/шлях`. Якщо тека, де лежить файл, недоступна на запис (CD, флешка лише для читання), — `/var/lib/orphus` для root або `~/.cache/orphus`.
 
 Щоб файл працював будь-де (SystemRescue, старі дистрибутиви, системи без bash), `bin/` має бути статичним: `--setup` збирає YARA повністю статично (потрібен `libcrypto.a`, на Debian/Ubuntu це `libssl-dev`). Якщо щось у `bin/` прив'язане до бібліотек системи, `--bundle` попередить.

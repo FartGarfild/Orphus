@@ -242,4 +242,18 @@ for i in $(seq 60); do grep -q 'Real-time:' $B/w23.out && pgrep -f 'worker.sh .*
 printf '%s' "$SH" > $B/od/$'live\nx.php'; for i in $(seq 20); do grep -q 'YARA_MATCH.*live.x.php' $B/w23.txt && break; sleep 0.5; done
 grep -q 'YARA_MATCH.*live.x.php' $B/w23.txt && ok "23 watch: content of a newline-named file is checked" || bad "23 watch" "$(tail -3 $B/w23.txt)"; kill -TERM -$mp 2>/dev/null; wait $mp 2>/dev/null
 fi
+if want 24 && command -v gpg >/dev/null; then  # ---- signed bundles
+export GNUPGHOME=$B/gh; mkdir -m 700 $B/gh $B/out; k(){ gpg --batch --quiet --passphrase '' --pinentry-mode loopback --quick-generate-key "$1" 2>/dev/null; }; k 'Rel <rel@t>'; k 'Two <two@t>'; k 'Two again <two2@t>'
+b(){ out=$("$A" -s $S -d $B/clean --bundle "$@" 2>&1); rc=$?; }; vf(){ gpg --batch --verify "$1.asc" "$1" >/dev/null 2>&1; }
+b $B/out/a.run --bundle-sign rel@t; [ $rc = 0 ] && vf $B/out/a.run && ok "24 .run signed, gpg --verify is happy" || bad "24 run" "rc=$rc $(tl)"
+b $B/out/a --bundle-sign rel@t; [ $rc = 0 ] && vf $B/out/a.tar.gz && ok "24 .tar.gz signed (suffix added)" || bad "24 tgz" "rc=$rc $(tl)"
+cp $B/out/a.run $B/out/x.run; cp $B/out/a.run.asc $B/out/x.run.asc; printf x >> $B/out/x.run; ! vf $B/out/x.run && ok "24 changed .run does not verify" || bad "24 tamper"
+b $B/out/n.run --bundle-sign nobody@t; [ $rc = 2 ] && [ ! -e $B/out/n.run ] && has 'no secret key' && ok "24 unknown key: stops before building" || bad "24 nokey" "rc=$rc"
+b $B/out/n.run --bundle-sign Two; [ $rc = 2 ] && has 'several' && ok "24 ambiguous key refused" || bad "24 ambiguous" "rc=$rc"
+out=$("$A" -s $S -d $B/clean --bundle-sign rel@t 2>&1); rc=$?; [ $rc = 2 ] && has 'together with --bundle' && ok "24 --bundle-sign without --bundle: clear message" || bad "24 alone" "rc=$rc"
+b $B/out/a.run; [ $rc = 0 ] && has 'older build' && ok "24 rebuilt without signing: old .asc is pointed out" || bad "24 stale"
+[ -z "$(ls $B/out | grep -E 'asc\.|tmp')" ] && ok "24 no temp files left" || bad "24 leftovers" "$(ls $B/out)"
+o=$($B/out/a.run -d $B/clean -j 1 2>&1); grep -q CLEAN <<<"$o" && ok "24 the .run still runs" || bad "24 run works"
+gpgconf --kill all 2>/dev/null; unset GNUPGHOME
+fi
 echo "passed=$pass failed=$fail"; [ $fail = 0 ]
