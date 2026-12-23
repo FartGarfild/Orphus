@@ -180,4 +180,66 @@ if want 18; then  # ---- no progress panel in a log
 run -d $B/clean; ! grep -q $'\033\[5A' <<<"$out" && hasnt 'Avg Speed:' && ok "18 no progress panel when output is not a terminal" || bad "18 panel in log"
 command -v script >/dev/null && { script -qec "$A -s $S -j 1 -d $B/clean -o $B/r.txt" /dev/null > $B/tty.out 2>&1; grep -q $'\033\[5A\|Workers :' $B/tty.out && ok "18 panel still drawn on a terminal" || bad "18 tty panel"; }
 fi
+if want 20; then  # ---- the archive sandbox never silently becomes "no sandbox"
+rm -rf $B/sb; mkdir -p $B/sb $B/sbin; (cd $B/bad && zip -q $B/sb/a.zip s.php && tar czf $B/sb/a.tgz s.php)
+# unzip/tar that record who ran them; "mount" that cannot make read-only binds
+SB=$(mktemp -d /var/tmp/orphus_tests_sb.XXXXXX); chmod 755 $SB; mkdir -m 777 $SB/log
+for t in unzip tar; do printf '#!/bin/bash\n[ "$(id -u)" = 0 ] && [ "$(readlink /proc/self/ns/user)" = "%s" ] && echo "%s as real root" >> %s/log/root\nexec %s "$@"\n' "$(readlink /proc/self/ns/user)" $t $SB "$(command -v $t)" > $SB/$t; chmod 755 $SB/$t; done
+sbrun(){ out=$(PATH=$1:$PATH "$A" -s $S -j 1 -o $B/r.txt -d $B/sb -A --sandbox-mode $2 2>&1); rc=$?; }
+mkdir -p $SB/nomount; printf '#!/bin/sh\ncase "$*" in *remount,ro*) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v mount)" > $SB/nomount/mount; chmod 755 $SB/nomount $SB/nomount/mount
+sbrun $SB/nomount:$SB chroot; [ ! -e $SB/log/root ] && ok "20 chroot binds not read-only: archive tool is not run as root outside the jail" || bad "20 chroot fallback" "$(sort $SB/log/root | uniq -c)"
+[ $rc = 2 ] || [ $rc = 1 ] && has 'INCOMPLETE' && grep -q SANDBOX_FAILED $B/r.txt.unchecked && ok "20 chroot failed: SANDBOX_FAILED, incomplete" || bad "20 chroot report" "rc=$rc $(tl)"
+rm -f $SB/log/root; mkdir -p $SB/nobw; printf '#!/bin/sh\nexit 1\n' > $SB/nobw/bwrap; chmod 755 $SB/nobw $SB/nobw/bwrap
+sbrun $SB/nobw:$SB bwrap; hasnt 'archive_member' && has INCOMPLETE && grep -q SANDBOX_FAILED $B/r.txt.unchecked && ok "20 --sandbox-mode bwrap that cannot start: not unpacked, incomplete" || bad "20 bwrap" "rc=$rc $(tl)"
+printf '#!/bin/sh\nexit 1\n' > $SB/nobw/unshare; chmod 755 $SB/nobw/unshare
+sbrun $SB/nobw:$SB auto; has 'archive_member=s.php' && has 'sandbox.*simple' && hasnt INCOMPLETE && [ ! -e $SB/log/root ] && ok "20 auto without bwrap/unshare: 'simple', and the report says so" || bad "20 auto" "rc=$rc $(tl) $(cat $SB/log/root 2>/dev/null)"
+printf '#!/bin/sh\nexit 1\n' | tee $SB/nobw/setpriv > $SB/nobw/runuser; chmod 755 $SB/nobw/*
+sbrun $SB/nobw:$SB auto; [ ! -e $SB/log/root ] && ok "20 no way to drop root: never unpacked as root" || bad "20 root parser" "$(sort $SB/log/root | uniq -c)"
+sbrun $SB none; has 'archive_member=s.php' && ok "20 --sandbox-mode none still works when asked for" || bad "20 none"
+rm -rf -- "${SB:?}"
+fi
+
+if want 21; then  # ---- no unverified https
+mkdir -p $B/n21 $B/a21/bin; cp "$AV" $B/a21/av.sh; for t in wget curl; do printf '#!/bin/sh\nexit 5\n' > $B/n21/$t; done    # "certificate not valid"
+cat > $B/a21/bin/busybox <<EOS
+#!/bin/bash
+[ "\$1" = wget ] && { echo "\$*" >> $B/bbwget.log; [ "\$2" = --help ] && exit 0; exit 1; }
+[ "\$1" = --list ] && { echo wget; exit 0; }
+[ "\$1" = --help ] && { echo BusyBox; exit 0; }
+exec busybox "\$@"
+EOS
+{ sed -n "/^net_fetch() {/,/^}/p" "$AV"; echo "OS=linux; BUSYBOX_BIN=$B/a21/bin/busybox; net_fetch https://example.org/x $B/dl21 5"; } > $B/f21.sh
+chmod +x $B/n21/* $B/a21/bin/busybox; PATH=$B/n21:$PATH bash $B/f21.sh >/dev/null 2>&1; ! grep -q 'https://' $B/bbwget.log 2>/dev/null && ok "21 wget and curl refuse the certificate: busybox wget is not used for https" || bad "21 insecure fallback" "$(cat $B/bbwget.log)"
+mkdir -p $B/s21; cp "$AV" $B/s21/av.sh; bbx=$(command -v busybox); for t in wget curl; do printf '#!/bin/bash\nwhile [ $# -gt 0 ]; do case "$1" in -O|-o) o="$2"; shift ;; http*) u="$1" ;; esac; shift; done; case "$u" in *mybb) cat %s > "$o" ;; *) exit 8 ;; esac\n' $bbx > $B/n21/$t; done; printf '#!/bin/sh\nexit 1\n' > $B/n21/apt-get; chmod +x $B/n21/*
+s(){ out=$(PATH=$B/n21:$PATH timeout 300 $B/s21/av.sh --setup --busybox-url https://x/mybb "$@" 2>&1); }
+h=$(sha256sum $bbx | cut -d' ' -f1); s; [ ! -e $B/s21/bin/busybox ] && has "$h" && ok "21 --busybox-url without a checksum: refused, hash printed" || bad "21 bb nosum"
+s --busybox-sha256 "$h"; [ -x $B/s21/bin/busybox ] && ok "21 --busybox-url with the right checksum: installed" || bad "21 bb sum" "$(tl)"
+fi
+
+if want 22; then  # ---- ClamAV signature check with sigtool, if there is one
+rm -rf $B/st; mkdir -p $B/st/net $B/st/sig/clamav; echo old > $B/st/sig/clamav/main.hdb; mkdir $B/st/c; echo "$(printf '%032x' 9):1:new" > $B/st/c/main.hdb; tar czf $B/st/m.tgz -C $B/st/c .; m=$(md5sum < $B/st/m.tgz | cut -d' ' -f1); { printf '%-512s' "ClamAV-VDB:x:1:1:90:$m:sig:b:1"; cat $B/st/m.tgz; } > $B/st/main.cvd
+for t in wget curl; do printf '#!/bin/bash\nwhile [ $# -gt 0 ]; do case "$1" in -O|-o) o="$2"; shift ;; http*) u="$1" ;; esac; shift; done; case "$u" in *main.cvd|*daily.cvd) cat %s > "$o" ;; *) exit 8 ;; esac\n' $B/st/main.cvd > $B/st/net/$t; done; printf '#!/bin/sh\nexit 1\n' > $B/st/net/git
+st(){ printf '#!/bin/sh\n%s\n' "$1" > $B/st/net/sigtool; chmod +x $B/st/net/*; out=$(PATH=$B/st/net:$PATH "$A" -s $B/st/sig -u 2>&1); }
+st 'echo "ERROR: cvdinfo: Verification: Cant verify database integrity"; exit 1'; grep -q old $B/st/sig/clamav/main.hdb && ok "22 forged CVD (right md5, bad signature): sigtool rejects it, old base kept" || bad "22 forged"
+st 'echo "Verification OK."'; grep -q new $B/st/sig/clamav/main.hdb && has 'signature' && ok "22 valid CVD signature: installed" || bad "22 valid" "$(tl)"
+fi
+
+if want 23; then  # ---- newline / TAB in names: the content is checked too
+rm -rf $B/od; mkdir -p $B/od $'/tmp/orphus_t23\nd'; d2=$'/tmp/orphus_t23\nd'
+printf '%s' "$SH" > $B/od/$'nl\nx.php'; printf '%s' "$SH" > $B/od/$'tab\tx.php'; printf '%s' "$SH" > $B/od/$'mix\001a\nb.php'; echo fine > $B/od/$'good\nname.txt'
+mkdir $B/od/$'dir\nq'; printf '%s' "$SH" > $B/od/$'dir\nq'/in.php; cp $B/known.bin $B/od/$'k\n.bin'; (cd $B/bad && zip -q $B/od/z.zip s.php); mv $B/od/z.zip $B/od/$'z\n.zip'; printf 'ok' > $B/od/plain.txt
+if command -v busybox >/dev/null; then F=$B/bbfind; mkdir -p $F; printf '#!/bin/sh\nexec busybox find "$@"\n' > $F/find; chmod +x $F/find; fi
+for v in gnu busybox; do P=$PATH; [ $v = busybox ] && { [ -n "${F:-}" ] || continue; P=$F:$PATH; }
+out=$(PATH=$P "$A" -s $S -j 2 -A -q --quarantine-dir $B/q23 -d $B/od -o $B/r23.txt -I --incremental-cache $B/ic23 2>&1); rc=$?
+miss=; for x in 'YARA_MATCH.*od/nl.x.php' 'YARA_MATCH.*od/tab.x.php' 'YARA_MATCH.*od/mix.a.b.php' 'YARA_MATCH.*od/dir.q/in.php' 'KNOWN_MALWARE.*od/k..bin' 'z..zip archive_member=s.php'; do has "$x" || miss+=" [$x]"; done
+[ -z "$miss" ] && ok "23 $v find: malware in files with newline/TAB names is found" || bad "23 $v content" "$miss"
+[ "$(grep -c 'SUSPICIOUS_FILENAME' <<<"$out")" -ge 7 ] && has 'SUSPICIOUS_FILENAME.*good.name.txt.*content was checked' && ok "23 $v find: odd names reported, and whether the content was checked" || bad "23 $v names" "$(grep -c SUSPICIOUS_FILENAME <<<"$out")"
+hasnt '\.odd|SUSPICIOUS_TMP_EXEC' && [ -e $B/od/$'nl\nx.php' ] && ! grep -aq 'od/nl\|od/tab\|od/good' $B/ic23 && ok "23 $v find: no internal paths shown, nothing moved, not cached" || bad "23 $v side effects" "$(grep -aE '\.odd|TMP_EXEC' <<<"$out" | head -2)"
+done
+rm -rf -- "$d2"
+P=$PATH; PATH=$P setsid "$A" -s $S -j 1 -d $B/od -w --watch-interval 1 -o $B/w23.txt > $B/w23.out 2>&1 & mp=$!
+for i in $(seq 60); do grep -q 'Real-time:' $B/w23.out && pgrep -f 'worker.sh .* rt ' >/dev/null && break; sleep 0.5; done; sleep 3
+printf '%s' "$SH" > $B/od/$'live\nx.php'; for i in $(seq 20); do grep -q 'YARA_MATCH.*live.x.php' $B/w23.txt && break; sleep 0.5; done
+grep -q 'YARA_MATCH.*live.x.php' $B/w23.txt && ok "23 watch: content of a newline-named file is checked" || bad "23 watch" "$(tail -3 $B/w23.txt)"; kill -TERM -$mp 2>/dev/null; wait $mp 2>/dev/null
+fi
 echo "passed=$pass failed=$fail"; [ $fail = 0 ]

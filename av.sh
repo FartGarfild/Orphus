@@ -239,6 +239,9 @@
 #                            simple|none (default: auto — picks the
 #                            strongest available: bwrap > unshare >
 #                            simple; --sandbox-mode none opts out).
+#                            A mode asked for by name that cannot start is
+#                            not replaced: the archives stay unopened
+#                            (SANDBOX_FAILED) and the scan is incomplete.
 #                            Rewritten from a person's draft after finding
 #                            and fixing several real bugs during
 #                            review/testing (broken bwrap argument
@@ -406,6 +409,7 @@
 #                            self-hosted since no upstream exists for yara)
 #   --busybox-url URL         Override the busybox download URL (internal
 #                            mirror), same idea as --yara-url
+#   --busybox-sha256 HEX      Required with --busybox-url
 #   --yara-sha256 HEX         Required with --yara-url: the sha256 the
 #                            downloaded file must have (it runs as root)
 #   --setup --compile         Force compiling from source even if
@@ -856,6 +860,7 @@ DO_CHECK_DEPS=false     # --check-deps: print dependency status and exit
 YARA_URL_ARG=""         # --yara-url: fetch a prebuilt yara/yarac tarball
                         # instead of compiling from source (own mirror/CDN)
 YARA_SHA256_ARG="${YARA_SHA256_ARG:-}"   # --yara-sha256: expected hash of the --yara-url file
+BUSYBOX_SHA256_ARG="${BUSYBOX_SHA256_ARG:-}"   # --busybox-sha256: expected hash of the --busybox-url file
 BUSYBOX_URL_ARG=""      # --busybox-url: override the busybox download URL
 
 # --- Quarantine ---
@@ -1084,8 +1089,8 @@ net_fetch() {
     }
 
     # Order: system wget -> system curl -> bundled busybox wget LAST. The
-    # busybox wget applet does not validate TLS certificates, so it only
-    # runs when neither system tool is installed (and warns for https).
+    # busybox wget applet does not validate TLS certificates, so it is never
+    # used for https, only for a plain http:// mirror given by the user.
     # wget --tries=2 (GNU default is 20) and curl's --speed-limit/--max-time
     # keep a stalled server from hanging a cron/--setup run forever; these
     # are time limits only (the size cap is still _fetch_size_ok below).
@@ -1126,7 +1131,13 @@ net_fetch() {
         if [ "$frc" -eq 0 ] && _fetch_size_ok "$dest"; then return 0; else rm -f "$dest" 2>/dev/null; fi
     fi
     if [ -n "$BUSYBOX_BIN" ] && "$BUSYBOX_BIN" wget --help &>/dev/null 2>&1; then
-        case "$url" in https://*) echo -e "${Y:-}[WARN] No system wget/curl -> busybox wget, which does NOT verify TLS certificates: $url${Z:-}" >&2 ;; esac
+        # It cannot check TLS certificates - and wget/curl may have failed
+        # above exactly because the certificate was wrong. No https with it.
+        case "$url" in https://*)
+            command -v wget &>/dev/null || command -v curl &>/dev/null || \
+                echo -e "${R:-}[FAIL] No wget or curl here, and busybox wget cannot verify TLS certificates -> not downloaded (install curl): $url${Z:-}" >&2
+            rm -f -- "${dest:?}" 2>/dev/null; return 1 ;;
+        esac
         if [ -n "$ua" ]; then
             "$BUSYBOX_BIN" wget -q -T "$timeout" -U "$ua" -O "$dest" "$url" 2>/dev/null; frc=$?
         else
@@ -1359,6 +1370,14 @@ download_busybox() {
     # verifier executes it)
     local _bpin=""
     [ -z "$BUSYBOX_URL_ARG" ] && [ "${OS}_${ARCH}" = "linux_x86_64" ] && _bpin="$PIN_BUSYBOX_X86_64"
+    if [ -n "$BUSYBOX_URL_ARG" ]; then
+        _bpin="${BUSYBOX_SHA256_ARG,,}"
+        if [ -s "$tmp" ] && [ -z "$_bpin" ]; then
+            echo -e "${R}[FAIL] --busybox-url needs --busybox-sha256 HEX (this program runs as root).${Z}"
+            echo "       The downloaded file has sha256 $(_sha256_of "$tmp"): compare it with a trusted value, then add --busybox-sha256."
+            rm -f -- "${tmp:?}"; return 1
+        fi
+    fi
     if [ -s "$tmp" ] && ! _pin_check "$tmp" "busybox" "$_bpin"; then
         rm -f "$tmp" 2>/dev/null
         return 1
@@ -2120,7 +2139,7 @@ parse_args() {
             -r|--max-ram|-j|--workers|-d|--dir|-s|--sigs|-m|--max-size|-o|--output|--ignore-sigs|-X|--exclude|\
             --archive-max-mb|--archive-ram-max-mb|--archive-max-extract-mb|--archive-max-depth|--archive-max-files|\
             --yara-timeout|--yara-rules|--sandbox-mode|--offline-root|--audit-since|--long-time-threshold|\
-            -b|--busybox|--busybox-url|--yara-url|--yara-sha256|--restore|--quarantine-max|--mb-key|--quarantine-dir|--quarantine-perm|--incremental-cache|\
+            -b|--busybox|--busybox-url|--busybox-sha256|--yara-url|--yara-sha256|--restore|--quarantine-max|--mb-key|--quarantine-dir|--quarantine-perm|--incremental-cache|\
             --watch-interval|--max-hex-patterns|--batch-size|--heur-batch-size|--pe-batch-size|--yara-engine|--yara-mode|--yara-threads|--packs|--bundle|--bundle-kind)
                 [ $# -ge 2 ] || { echo "[FAIL] $1 needs a value" >&2; exit 2; } ;;
         esac
@@ -2251,6 +2270,7 @@ parse_args() {
             --no-busybox)    ALLOW_BUSYBOX=false; shift ;;
             -b|--busybox)    BUSYBOX_PATH_ARG="$2"; shift 2 ;;
             --busybox-url)   BUSYBOX_URL_ARG="$2"; shift 2 ;;
+            --busybox-sha256) BUSYBOX_SHA256_ARG="$2"; shift 2 ;;
             --yara-url)      YARA_URL_ARG="$2"; shift 2 ;;
             --yara-sha256)   YARA_SHA256_ARG="$2"; shift 2 ;;
             --restore)       RESTORE_ARG="$2"; shift 2 ;;
@@ -3112,6 +3132,19 @@ update_signatures() {
         want=$(printf '%s' "$hdr" | grep -oE ':[0-9a-f]{32}:' | head -1 | tr -d ':')
         if [ -n "$want" ] && [ "$(tail -c +513 "$dl/$db.cvd" | bb md5sum 2>/dev/null | cut -d' ' -f1)" != "$want" ]; then
             echo "  ! ClamAV $db: damaged download (md5 differs from the CVD header) -> keeping the previous copy"; UPDATE_FAILED+=" clamav-$db"; continue
+        fi
+        # The md5 only finds damage. Who made the file is proved by the RSA
+        # signature in the header; ClamAV's own sigtool checks it.
+        if command -v sigtool &>/dev/null; then
+            hdr=$(cd "$dl" && sigtool --info="$db.cvd" 2>&1)
+            case "$hdr" in
+                *"Verification OK"*) echo "  ✓ ClamAV $db: publisher's signature valid" ;;
+                *[Vv]erif*|*integrity*|*[Ss]ignature*)
+                    echo "  ! ClamAV $db: sigtool does NOT confirm the publisher's signature -> keeping the previous copy"; UPDATE_FAILED+=" clamav-$db"; continue ;;
+                *) echo "  - ClamAV $db: sigtool gave no answer about the signature -> only the md5 was checked" ;;
+            esac
+        else
+            echo "  - ClamAV $db: publisher's signature not checked (no sigtool; it comes with the clamav package)"
         fi
         stage=$(mktemp -d "$clam_dir/.new.XXXXXX" 2>/dev/null)
         if [ -n "$stage" ] && { tail -c +513 "$dl/$db.cvd" | tar -xoz -C "$stage" 2>/dev/null; } && [ -n "$(ls "$stage" 2>/dev/null)" ]; then
@@ -5477,6 +5510,7 @@ extract_setup_module() {
         echo 'BUSYBOX_BIN="${BUSYBOX_BIN:-}"'
         echo 'ALLOW_BUSYBOX="${ALLOW_BUSYBOX:-true}"'
         echo 'BUSYBOX_URL_ARG="${BUSYBOX_URL_ARG:-}"'
+        echo 'BUSYBOX_SHA256_ARG="${BUSYBOX_SHA256_ARG:-}"'
         echo 'BUSYBOX_PATH_ARG="${BUSYBOX_PATH_ARG:-}"'
         echo 'DEBUG_MODE="${DEBUG_MODE:-false}"'
         echo 'OS=""; ARCH=""'
@@ -6737,73 +6771,66 @@ collect_files() {
         # system find at all) — incremental mode has no effect on this
         # path, every file is always scanned (correct, just not
         # IOPS-optimized here).
-        bb find -H "$ROOT_DIR" "${excl[@]}" -type f -print 2>/dev/null | _under_root > "$WORK_DIR/all_files.tsv"
+        # Same record rules as above: NUL-terminated, a newline inside a name
+        # becomes \001; such names and names with a TAB are set aside.
+        bb find -H "$ROOT_DIR" "${excl[@]}" -type f -print0 2>/dev/null | tr '\n\000' '\001\n' \
+            | bb awk -v bad="$WORK_DIR/odd_names.lst" '/[\001\t]/ { print "0\t0\t0\t" $0 > bad; next } { print }' \
+            | _under_root > "$WORK_DIR/all_files.tsv"
         SKIPPED_UNCHANGED=0
     fi
+    _queue_odd_names
     TOTAL_FILES=$(bb wc -l < "$WORK_DIR/all_files.tsv" | tr -d ' ')
     if [ "${SKIPPED_UNCHANGED:-0}" -gt 0 ] 2>/dev/null; then
         echo -e "[*] Files queued: ${C}${TOTAL_FILES}${Z} (skipped ${C}${SKIPPED_UNCHANGED}${Z} unchanged since last clean scan)\n"
     else
         echo -e "[*] Files queued: ${C}${TOTAL_FILES}${Z}\n"
     fi
+}
 
-    # FIX (real gap found in security review): every path above collects
-    # files via newline-separated `find -print`/-printf — a filename
-    # containing an actual embedded newline byte (unusual, but real and
-    # legal on Linux — confirmed directly: `touch` happily creates one)
-    # would get SPLIT across two lines there, and the resulting garbage
-    # fragments essentially never match a real file, so `[ -f ... ]`-style
-    # checks downstream just silently skip it. That means a file named
-    # this way could dodge scanning ENTIRELY — a real, if obscure, evasion
-    # technique specifically worth caring about in an AV scanner. Fully
-    # converting the whole collection/pool-distribution pipeline to
-    # NUL-separated records would close this more completely, but it's a
-    # substantial rewrite of a heavily-tested core path; this is the
-    # narrower, lower-risk fix: a SEPARATE, NUL-safe (-print0) pass whose
-    # only job is to catch and flag anomalous filenames directly — no
-    # legitimate file has a newline (or other raw control byte) in its
-    # name, so the mere existence of one is itself a strong signal, even
-    # though this pass doesn't try to hash/YARA-scan its CONTENT.
-    # FIX (real bug found in testing): this file used to be named
-    # "pool_anomaly.txt" — which matched the SAME "pool_*.txt" glob the
-    # worker-launch loop uses to decide what to spawn a worker for! A
-    # worker started up treating it as a real work queue, found nothing
-    # scannable in it, and overwrote it with its own startup/completion
-    # log lines — clobbering the THREAT line before it was ever read.
-    # Renamed to a pattern that can't collide with that glob; the
-    # aggregation call sites explicitly include it as a second path
-    # alongside pool_*.txt instead.
-    # FIX (real perf problem reported: ~9 minutes to index 3M files):
-    # this used to run a SEPARATE, FULL SECOND `find -print0` traversal
-    # of the ENTIRE target tree just to catch anomalous filenames —
-    # doubling the filesystem-walk cost on every scan, dominant exactly
-    # at the multi-million-file scale where it hurts most. The same
-    # detection is derivable from the MAIN find pass's OWN output
-    # instead, with zero extra tree-walking: an embedded newline in a
-    # filename SPLITS that record across two lines of the -printf output
-    # (confirmed directly) — the first half still looks like a normal,
-    # well-formed "size\tmode\tmtime\tpath..." line (just with a
-    # truncated path), but the second half is an orphaned fragment that
-    # does NOT start with the expected "digit\tdigit\tfloat\t" prefix.
-    # Grepping the ALREADY-COLLECTED listing for lines that don't match
-    # that prefix finds exactly those orphaned fragments — same
-    # detection, one tree-walk instead of two. Only applies on the
-    # sys_find_printf_ok path (the common case); the plain -print
-    # fallback (no GNU find) doesn't have a structured prefix to check
-    # against, so this pass is skipped there rather than adding back a
-    # separate full traversal for a less-common environment.
-    if [ "$sys_find_printf_ok" = true ]; then
-        local anomaly_report="$WORK_DIR/reports/anomaly_findings.txt"
-        : > "$anomaly_report" 2>/dev/null
-        # records set aside by the collection pass above (newline / TAB in
-        # a file or directory name): flagged, never scanned or cached
-        [ -s "$WORK_DIR/odd_names.lst" ] && while IFS= read -r frag; do
-            [ -z "$frag" ] && continue
-            frag="${frag#*	*	*	}"
-            printf 'THREAT:SUSPICIOUS_FILENAME|%s|newline/TAB byte in the file or directory name -- not scanned by the normal pipeline; investigate directly (find PATH -type f -print0)\n' \
-                "$(printf '%s' "$frag" | tr '\001-\037\177' '?' | head -c 300)" >> "$anomaly_report"
-        done < "$WORK_DIR/odd_names.lst"
-    fi
+# Files whose path has a newline or TAB cannot go through the line-based
+# lists between find, the workers, sha256sum and yara. Skipping them (as
+# before, with only a SUSPICIOUS_FILENAME line) let anyone hide a shell by its
+# name. So each gets a stand-in: a symlink with a plain name in the private
+# work dir, scanned like any other file; the worker shows the real path (see
+# _odd_real). Never cached by -I, never moved by -q.
+# The name itself stays a finding, saying whether the content was checked.
+ODD_SEQ=0
+_odd_link() {   # $1 real path -> 0 and the stand-in's path in $_ODD
+    local b="${1##*/}"
+    ODD_SEQ=$(( ODD_SEQ + 1 ))
+    mkdir -p "$WORK_DIR/reports/.odd" 2>/dev/null
+    b="${b: -100}"; [ -n "$b" ] || b="${1##*/}"      # the end keeps the extension
+    _ODD="$WORK_DIR/reports/.odd/${2:-}${ODD_SEQ}_${b//[!A-Za-z0-9._-]/_}"
+    ln -s -- "$1" "$_ODD" 2>/dev/null && [ -f "$_ODD" ]
+}
+_queue_odd_names() {
+    local rep="$WORK_DIR/reports/anomaly_findings.txt" rec pat f IFS=
+    local -a hits
+    : > "$rep" 2>/dev/null
+    [ -s "$WORK_DIR/odd_names.lst" ] || return 0
+    while read -r rec; do
+        rec="${rec#*$'\t'*$'\t'*$'\t'}"
+        [ -n "$rec" ] || continue
+        # \001 may stand for a newline or be a real \001 byte: match any
+        # single character there and take every file that fits
+        case "$rec" in
+            *$'\001'*)
+                pat="${rec//\\/\\\\}"; pat="${pat//\*/\\*}"; pat="${pat//\?/\\?}"; pat="${pat//\[/\\[}"
+                pat="${pat//$'\001'/?}"
+                hits=($pat) ;;
+            *) hits=("$rec") ;;
+        esac
+        local ok=false
+        for f in "${hits[@]}"; do
+            [ -f "$f" ] && [ ! -L "$f" ] && _odd_link "$f" || continue
+            ok=true; printf '%s\t%s\t%s\n' "$(bb stat -c %s "$f" 2>/dev/null || echo 1)" "$(bb stat -c %a "$f" 2>/dev/null || echo 0)" "$_ODD" >> "$WORK_DIR/all_files.tsv"
+        done
+        rec=$(printf '%s' "$rec" | tr '\001-\037\177' '?' | head -c 1000)
+        printf 'THREAT:SUSPICIOUS_FILENAME|%s|newline/TAB in the file or directory name; %s\n' "${rec//|/$'\034'}" \
+            "$([ "$ok" = true ] && echo "its content was checked like any other file" || echo "its content was NOT checked, look at it by hand")" >> "$rep"
+        [ "$ok" = true ] || printf 'F\tunusual file name, could not be opened\t%s\n' "$rec" >> "$WORK_DIR/reports/odd.unchecked"
+    done < "$WORK_DIR/odd_names.lst"
+    return 0
 }
 
 split_pools() {
@@ -7342,6 +7369,10 @@ build_report() {
         [ -n "$ql" ] && quarantine_line="${quarantine_line}
  Left in place (-q) : ${ql}"
     fi
+    [ -e "$WORK_DIR/reports/.sandbox_failed" ] && \
+        SCAN_INCOMPLETE+="archives were not opened, sandbox failed (SANDBOX_FAILED; try --sandbox-mode auto); "
+    [ -e "$WORK_DIR/reports/.sandbox_simple" ] && skipped_line="${skipped_line}
+ Archive sandbox    : simple - unpacked as nobody, but without a private file system (bwrap / user namespaces do not work here)"
     [ -n "$SCAN_INCOMPLETE" ] && ram_line="${ram_line}
  Result             : SCAN INCOMPLETE - ${SCAN_INCOMPLETE%; }"
     # findings that are only "could not be scanned" are not malware
@@ -7574,12 +7605,16 @@ feed_realtime_path() {
     [ -f "$path" ] || return 0
     case "$path" in
         *$'\n'*|*$'\t'*)
-            # Same verdict as collect_files' anomaly pass. Never sent to the
-            # worker: a newline splits the FIFO line, a TAB is a field
-            # separator in the worker's "size<TAB>mode<TAB>path" protocol.
-            f=$(printf '%s' "$path" | tr '\n\t' '??')
-            printf 'THREAT:SUSPICIOUS_FILENAME|%s|contains embedded newline/tab byte in the filename itself -- not scanned via the normal pipeline, which splits on these; investigate directly\n' "$f" >> "$REALTIME_REPORT"
-            [ -n "$LIVE_REPORT_FILE" ] && [ ! -L "$LIVE_REPORT_FILE" ] && printf '[%s] [SUSPICIOUS_FILENAME] %s contains embedded newline/tab byte in the filename itself\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$f" >> "$LIVE_REPORT_FILE" 2>/dev/null
+            # As in the base scan (_queue_odd_names): the name is reported,
+            # the content goes to the worker under a plain stand-in name.
+            f="${path//[$'\001'-$'\037'$'\177']/?}"
+            local note="newline/TAB in the file or directory name; its content was checked like any other file"
+            [ -L "$path" ] && return 0
+            # $BASHPID: this runs in several subshells, each with its own counter
+            if _odd_link "$path" "rt${BASHPID}_"; then printf '%s\n' "$_ODD" >&3 2>/dev/null || true
+            else note="newline/TAB in the file or directory name; its content was NOT checked, look at it by hand"; fi
+            printf 'THREAT:SUSPICIOUS_FILENAME|%s|%s\n' "${f//|/$'\034'}" "$note" >> "$REALTIME_REPORT"
+            [ -n "$LIVE_REPORT_FILE" ] && [ ! -L "$LIVE_REPORT_FILE" ] && printf '[%s] [SUSPICIOUS_FILENAME] %s %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$f" "$note" >> "$LIVE_REPORT_FILE" 2>/dev/null
             return 0 ;;
     esac
     printf '%s\n' "$path" >&3 2>/dev/null || true
@@ -7595,7 +7630,8 @@ _rt_snapshot() {
         command find "$ROOT_DIR" -type f "${ex[@]}" -printf '%C@\t%p\0' 2>/dev/null | tr '\n\0' '\001\n'
     elif stat -c '%Z' "$WORK_DIR" >/dev/null 2>&1; then
         # busybox find: no -printf
-        find "$ROOT_DIR" -type f "${ex[@]}" -exec stat -c $'%Z\t%n' {} + 2>/dev/null
+        find "$ROOT_DIR" -type f "${ex[@]}" -exec stat -c $'%Z\t%n\002' {} + 2>/dev/null \
+            | bb awk 'BEGIN { RS = "\002\n" } { gsub(/\n/, "\001"); print }'     # newline in a name -> \001, as above
     else
         # BSD stat (macOS): new paths only, as before
         find "$ROOT_DIR" -type f "${ex[@]}" 2>/dev/null | awk '{ print "0\t" $0 }'
@@ -8041,7 +8077,7 @@ main() {
         # -b/--busybox-url were silently ignored by --setup.
         YARA_URL_ARG="$YARA_URL_ARG" YARA_SHA256_ARG="$YARA_SHA256_ARG" SETUP_FORCE="$SETUP_FORCE" \
         SETUP_COMPILE_ONLY="$SETUP_COMPILE_ONLY" ALLOW_BUSYBOX="$ALLOW_BUSYBOX" \
-        BUSYBOX_URL_ARG="$BUSYBOX_URL_ARG" BUSYBOX_PATH_ARG="$BUSYBOX_PATH_ARG" \
+        BUSYBOX_URL_ARG="$BUSYBOX_URL_ARG" BUSYBOX_SHA256_ARG="$BUSYBOX_SHA256_ARG" BUSYBOX_PATH_ARG="$BUSYBOX_PATH_ARG" \
         DEBUG_MODE="$DEBUG_MODE" \
             "$WORKER_BASH" "$SCRIPT_DIR/setup_module.sh" "${setup_args[@]}"
         exit $?
@@ -9230,6 +9266,27 @@ _archive_type() {
 
 _sandbox_has() { command -v "$1" &>/dev/null; }
 
+# "The requested isolation is not there": the unpacking command was NOT run.
+# Never a reason to run it without the isolation - an archive is attacker
+# made and the scanner is usually root. Only --sandbox-mode none does that.
+SANDBOX_RC=99
+# How root becomes nobody for an unpacker: command in _SB_DROP, uid:gid in
+# _SB_OWNER. Each candidate is tried once, not just looked up.
+_SB_DROP=(); _SB_OWNER=""; _SB_DROP_CHECKED=false
+_sandbox_dropper() {
+    if [ "$_SB_DROP_CHECKED" = false ]; then
+        _SB_DROP_CHECKED=true
+        if _sandbox_has setpriv && setpriv --reuid 65534 --regid 65534 --clear-groups true 2>/dev/null; then
+            _SB_DROP=(setpriv --reuid 65534 --regid 65534 --clear-groups); _SB_OWNER="65534:65534"
+        elif _sandbox_has runuser && runuser -u "$SANDBOX_USER" -- true 2>/dev/null; then
+            _SB_DROP=(runuser -u "$SANDBOX_USER" --)
+            _SB_OWNER="$SANDBOX_USER:$(id -gn "$SANDBOX_USER" 2>/dev/null || echo "$SANDBOX_USER")"
+        elif [ -n "$BUSYBOX_BIN" ] && "$BUSYBOX_BIN" setuidgid 65534:65534 true 2>/dev/null; then
+            _SB_DROP=("$BUSYBOX_BIN" setuidgid 65534:65534); _SB_OWNER="65534:65534"
+        fi
+    fi
+    [ ${#_SB_DROP[@]} -gt 0 ]
+}
 _sandbox_run_bwrap() {
     local target_dir="$1" archive_src="$2"; shift 2
     local args=(
@@ -9293,14 +9350,8 @@ _sandbox_run_unshare() {
     # So root first becomes nobody, and only then enters the namespace.
     local dropper=() owner=""
     if [ "$(id -u)" = "0" ]; then
-        if _sandbox_has setpriv; then
-            dropper=(setpriv --reuid 65534 --regid 65534 --clear-groups); owner="65534:65534"
-        elif _sandbox_has runuser; then
-            dropper=(runuser -u "$SANDBOX_USER" --)
-            owner="$SANDBOX_USER:$(id -gn "$SANDBOX_USER" 2>/dev/null || echo "$SANDBOX_USER")"
-        else
-            _sandbox_run_simple "$target_dir" "$archive_src" "$@"; return
-        fi
+        _sandbox_dropper || return "$SANDBOX_RC"
+        dropper=("${_SB_DROP[@]}"); owner="$_SB_OWNER"
         chown "$owner" "$target_dir" 2>/dev/null
         case "$archive_src" in
             */av_arch_*_in.*/*) chown "$owner" "$(dirname "$archive_src")" "$archive_src" 2>/dev/null ;;
@@ -9313,9 +9364,9 @@ _sandbox_run_unshare() {
 
 _sandbox_run_chroot() {
     local target_dir="$1" archive_src="$2"; shift 2
-    [ "$(id -u)" = "0" ] || { "$@"; return; }  # chroot needs root
+    [ "$(id -u)" = "0" ] || return "$SANDBOX_RC"  # chroot needs root
     local chroot_dir
-    chroot_dir=$(mktemp -d "/tmp/av_chroot.${MAIN_SCRIPT_PID}.XXXXXX" 2>/dev/null) || { "$@"; return; }
+    chroot_dir=$(mktemp -d "/tmp/av_chroot.${MAIN_SCRIPT_PID}.XXXXXX" 2>/dev/null) || return "$SANDBOX_RC"
     mkdir -p "$chroot_dir"/{bin,lib,lib64,usr,proc,dev,sbin} 2>/dev/null
 
     # FIX (real bug found in testing): binding target_dir to "$chroot_dir/tmp"
@@ -9344,9 +9395,8 @@ _sandbox_run_chroot() {
     # its own, silently leaving a writable bind mount of OUR OWN tools
     # directory (where busybox/yara/grep/bash live) inside the jail. Every
     # bind here is now read-only AND VERIFIED; if read-only can't be
-    # confirmed for ANY of them, the whole chroot attempt aborts and falls
-    # back to unsandboxed extraction rather than silently running with a
-    # writable hole in the isolation it exists to provide.
+    # confirmed for ANY of them, the whole chroot attempt aborts and the
+    # archive stays unopened (SANDBOX_FAILED in the report).
     _cbind() {
         mount --bind "$1" "$2" 2>/dev/null || return 1
         mounted+=("$2")
@@ -9362,7 +9412,7 @@ _sandbox_run_chroot() {
     # target_dir (the extraction destination) legitimately needs to stay
     # writable — that's where the archive's own contents get written —
     # so it deliberately does NOT go through the read-only _cbind above.
-    mount --bind "$target_dir" "${chroot_dir}${target_dir}" 2>/dev/null && mounted+=("${chroot_dir}${target_dir}")
+    mount --bind "$target_dir" "${chroot_dir}${target_dir}" 2>/dev/null && mounted+=("${chroot_dir}${target_dir}") || _bind_failed=true
 
     # The archive file itself lives OUTSIDE target_dir — bind its
     # containing directory too (read-only), same real path, so the
@@ -9420,10 +9470,8 @@ _sandbox_run_chroot() {
     local rc
 
     if [ "$_bind_failed" = true ]; then
-        echo "[WARN] chroot sandbox: at least one bind mount could not be verified read-only -- refusing to run the extraction inside a jail with an unconfirmed writable hole in it. Falling back to unsandboxed extraction for this archive." >&2
         _cleanup_chroot
-        "$@"
-        return
+        return "$SANDBOX_RC"
     fi
 
     chroot "$chroot_dir" /bin/bash -c 'cd "$1"; shift; exec "$@"' _ "$target_dir" "$@"
@@ -9452,13 +9500,8 @@ _sandbox_run_simple() {
         # nothing, silently) and read the staged archive copy. chown to
         # exactly the uid/gid we drop to -- NOT chmod 0777: a world-writable
         # dir lets any other local user plant/swap files in it mid-scan.
-        if _sandbox_has setpriv; then
-            dropper=(setpriv --reuid 65534 --regid 65534 --clear-groups)
-            owner="65534:65534"
-        elif _sandbox_has runuser; then
-            dropper=(runuser -u "$SANDBOX_USER" --)
-            owner="$SANDBOX_USER:$(id -gn "$SANDBOX_USER" 2>/dev/null || echo "$SANDBOX_USER")"
-        fi
+        _sandbox_dropper || return "$SANDBOX_RC"
+        dropper=("${_SB_DROP[@]}"); owner="$_SB_OWNER"
         if [ -n "$owner" ]; then
             chown "$owner" "$target_dir" 2>/dev/null
             # Only our own private staging copy (scan_archive), never a site file.
@@ -9537,7 +9580,7 @@ _sandbox_resolve() {
     [ "$_SANDBOX_CHECKED" = true ] && return
     _SANDBOX_CHECKED=true
     _sandbox_pick_mode
-    [ "$SANDBOX_MODE" = none ] || _sandbox_busybox
+    case "$SANDBOX_MODE" in none|failed) ;; *) _sandbox_busybox ;; esac
 }
 _sandbox_pick_mode() {
     local want="$SANDBOX_MODE" m d
@@ -9548,7 +9591,9 @@ _sandbox_pick_mode() {
         bwrap|unshare|chroot) cand=("$want") ;;
         *) return ;;
     esac
-    SANDBOX_MODE=simple
+    # auto may step down to "simple" (still not root, but no private view of
+    # the file system; the report says so). A mode asked for by name may not.
+    if [ "$want" = auto ]; then SANDBOX_MODE=simple; else SANDBOX_MODE=failed; fi
     d=$(mktemp -d "${TMPDIR:-/tmp}/av_arch_${MAIN_SCRIPT_PID}_probe.XXXXXX" 2>/dev/null) || d=""
     for m in "${cand[@]}"; do
         [ -n "$d" ] || break
@@ -9557,29 +9602,24 @@ _sandbox_pick_mode() {
     done
     [ -n "$d" ] && rm -rf "$d"
     if [ "$SANDBOX_MODE" = simple ]; then
-        log "Sandbox mode '$want' (${cand[*]}) does not work here -- archives are extracted in 'simple' mode"
-        [ "$want" != auto ] && echo "[WARN] --sandbox-mode $want does not work here -- archives are extracted in 'simple' mode" >&2
+        : > "$REPORT_DIR/.sandbox_simple"
+        log "Sandbox mode auto: ${cand[*]} do not work here -- archives are extracted in 'simple' mode"
+    elif [ "$SANDBOX_MODE" = failed ]; then
+        log "Sandbox mode '$want' does not work here -- archives are not opened"
     fi
 }
 
 run_sandboxed() {
     local target_dir="$1" archive_src="$2"; shift 2
-    local mode="$SANDBOX_MODE"
-    if [ "$mode" = "auto" ]; then
-        if _sandbox_has bwrap; then mode="bwrap"
-        elif _sandbox_has unshare; then mode="unshare"
-        else mode="simple"; fi
-    fi
-    case "$mode" in
-        bwrap)    _sandbox_has bwrap    && { _sandbox_run_bwrap "$target_dir" "$archive_src" "$@"; return; } ;;
-        unshare)  _sandbox_has unshare  && { _sandbox_run_unshare "$target_dir" "$archive_src" "$@"; return; } ;;
-        chroot)   _sandbox_has chroot   && { _sandbox_run_chroot "$target_dir" "$archive_src" "$@"; return; } ;;
-        simple)   { _sandbox_run_simple "$target_dir" "$archive_src" "$@"; return; } ;;
-        none|*)   "$@"; return ;;
+    # auto was replaced by a mode that works in _sandbox_resolve
+    case "$SANDBOX_MODE" in
+        bwrap)   _sandbox_run_bwrap "$target_dir" "$archive_src" "$@" ;;
+        unshare) _sandbox_run_unshare "$target_dir" "$archive_src" "$@" ;;
+        chroot)  _sandbox_run_chroot "$target_dir" "$archive_src" "$@" ;;
+        simple)  _sandbox_run_simple "$target_dir" "$archive_src" "$@" ;;
+        none)    "$@" ;;
+        *)       return "$SANDBOX_RC" ;;
     esac
-    # Requested mode's tool isn't actually available -> run unsandboxed
-    # rather than silently fail extraction entirely.
-    "$@"
 }
 
 _archive_extract() {
@@ -9881,7 +9921,9 @@ scan_archive() {
         log "Archive NOT scanned (no temp dir for staging copy): $where"; _unchecked A "no temp dir for extraction" "$top_archive"; return; }
     _ACTIVE_EXTRACT_DIRS+=("$stage_dir")
     staged="$stage_dir/${cur##*/}"
-    timeout "$_ARCH_TMO" cp -P -- "$cur" "$staged" 2>/dev/null
+    local csrc="$cur"
+    case "$cur" in "$REPORT_DIR/.odd/"*) csrc=$(readlink -- "$cur"; echo x); csrc="${csrc%$'\n'x}" ;; esac
+    timeout "$_ARCH_TMO" cp -P -- "$csrc" "$staged" 2>/dev/null
     if [ -L "$staged" ] || [ ! -f "$staged" ] || \
        [ "$(_stat_size "$staged" 2>/dev/null || echo 0)" -gt $(( ARCHIVE_MAX_MB * 1024 * 1024 )) ]; then
         rm -rf "$extract_dir" "$stage_dir"; _ACTIVE_EXTRACT_DIRS=("${_ACTIVE_EXTRACT_DIRS[@]:0:n_tracked}")
@@ -9949,6 +9991,9 @@ scan_archive() {
         case "$atype:$xrc:${_SB_BB:+$BB_APPLETS}" in
             zip:1:*" unzip "*) _unchecked A "damaged or encrypted: unpacking failed (rc=1)${cur_rel:+, inside: $cur_rel}" "$top_archive" ;;
             zip:1:*) ;;
+            *:"$SANDBOX_RC":*)
+                : > "$REPORT_DIR/.sandbox_failed"
+                _unchecked A "SANDBOX_FAILED: the isolation for unpacking could not be set up, archive not opened" "$top_archive" ;;
             *:12[67]:*) _unchecked A "the unpacking program could not be started (rc=$xrc)" "$top_archive" ;;
             *:124:*) _unchecked A "unpacking took longer than ${_ARCH_TMO} s${cur_rel:+, inside: $cur_rel}" "$top_archive" ;;
             *) _unchecked A "damaged or encrypted: unpacking failed (rc=$xrc)${cur_rel:+, inside: $cur_rel}" "$top_archive" ;;
@@ -10090,12 +10135,21 @@ _safe_append() {
     [ -L "$1" ] && return 0
     printf '%s\n' "$2" >> "$1" 2>/dev/null
 }
+# Stand-in for a file with a newline/TAB in its path (made by the main script,
+# _odd_link)? Then $_REAL = its real path with control characters masked.
+_odd_real() {
+    case "$1" in "$REPORT_DIR/.odd/"*) ;; *) return 1 ;; esac
+    _REAL=$(readlink -- "$1" 2>/dev/null; echo x); _REAL="${_REAL%$'\n'x}"
+    _REAL="${_REAL//[$'\001'-$'\037'$'\177']/?}"
+    [ -n "$_REAL" ] || _REAL="$1"
+    return 0
+}
 # Something was NOT checked: "F" = a file (the scan is then incomplete),
 # "A" = an archive that did not open completely (listed in the report).
 _unchecked() {   # F|A, reason, path...
     local k="$1" why="${2//[$'\001'-$'\037'$'\177']/ }" f; shift 2
     for f in "$@"; do
-        f="${MEDIA_MAP[$f]:-$f}"
+        f="${MEDIA_MAP[$f]:-$f}"; _odd_real "$f" && f="$_REAL"
         printf '%s\t%s\t%s\n' "$k" "$why" "${f//$'\n'/?}" >> "$REPORT_DIR/$WORKER_ID.unchecked"
         [ "$WORKER_ID" = rt ] && _safe_append "$LIVE_REPORT_FILE" "$(printf '[%s] [NOT_CHECKED] %s %s' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "${f//[$'\001'-$'\037'$'\177']/?}" "$why")"
     done
@@ -10128,7 +10182,8 @@ _ign_lines() {
     fi
 }
 threat() {
-    local type="$1" file="$2" info="${3:-}"
+    local type="$1" file="$2" info="${3:-}" _odd=false
+    _odd_real "$file" && { file="$_REAL"; _odd=true; }
 
     # ClamAV PUA.* ("potentially unwanted": adware, packers, hack tools) are
     # off unless the pack has them (--clam-pua / +pua). Their YARA part is
@@ -10236,6 +10291,7 @@ threat() {
             [ -n "$_AT" ] && { _q_skip "hit inside an archive" "$file"; return 0; } ;;
         esac
     fi
+    [ "$_odd" = true ] && { _q_skip "newline/TAB in the name, move it by hand" "$file"; return 0; }
     _q_system_path "$file" && { _q_skip "system path" "$file"; return 0; }
     quarantine_file "$file" "$type"
 }
@@ -10910,7 +10966,8 @@ _flush_b64_batch() {
     BATCH_B64=()
 }
 check_file_heuristics() {
-    local file="$1" size="$2" oct="$3"
+    local file="$1" size="$2" oct="$3" path="$1"
+    _odd_real "$file" && path="$_REAL"      # checks of the path itself look at the real one
 
     if [ "$size" -lt "$MAX_SIZE" ]; then
         # REVERTED to always running this own grep-based pass (see the
@@ -10934,10 +10991,10 @@ check_file_heuristics() {
     esac
 
     # Known miner/botnet file names (IOC lists defined in the main script)
-    if [ -n "${AV_IOC_PATH_ANY_RE:-}" ] && [[ "$file" =~ $AV_IOC_PATH_ANY_RE ]]; then
+    if [ -n "${AV_IOC_PATH_ANY_RE:-}" ] && [[ "$path" =~ $AV_IOC_PATH_ANY_RE ]]; then
         threat "KNOWN_MALWARE_PATH" "$file" "ioc=${BASH_REMATCH[1]}|miner/botnet file name"
-    elif [ -n "${AV_IOC_PATH_TMP_RE:-}" ] && [[ "$file" =~ $AV_IOC_PATH_TMP_RE ]]; then
-        local _ib="${file##*/}"
+    elif [ -n "${AV_IOC_PATH_TMP_RE:-}" ] && [[ "$path" =~ $AV_IOC_PATH_TMP_RE ]]; then
+        local _ib="${path##*/}"
         threat "KNOWN_MALWARE_PATH" "$file" "ioc=${_ib//|/?}|miner/botnet file name (temp or bin dir)"
     fi
 
@@ -10948,9 +11005,9 @@ check_file_heuristics() {
     #   - any path part below the temp dir starts with "." and the file is
     #     executable (x bit) or a binary/script (ELF / "#!"), or
     #   - the file is an ELF binary at all (hidden or not).
-    case "$file" in
+    case "$path" in
         */tmp/*|*/dev/shm/*)
-            local _tr="${file##*/tmp/}" _ts="${file##*/dev/shm/}" _tt _tx=false _th=false
+            local _tr="${path##*/tmp/}" _ts="${path##*/dev/shm/}" _tt _tx=false _th=false
             [ "${#_ts}" -lt "${#_tr}" ] && _tr="$_ts"
             case "/$_tr" in */.*) _th=true ;; esac
             _ft_set "$file"; _tt=$_FT
@@ -11187,8 +11244,10 @@ run_scan_loop() {
         else
             file="$col1"
             [ -z "$file" ] || [ ! -f "$file" ] || [ ! -r "$file" ] && continue
-            size=$(_stat_size "$file") || continue
-            oct=$(_stat_mode "$file")
+            case "$file" in
+                "$REPORT_DIR/.odd/"*) size=$(bb stat -L -c %s "$file" 2>/dev/null) || continue; oct=$(bb stat -L -c %a "$file" 2>/dev/null) ;;
+                *) size=$(_stat_size "$file") || continue; oct=$(_stat_mode "$file") ;;
+            esac
         fi
 
         [ -z "$file" ] || [ ! -f "$file" ] || [ ! -r "$file" ] && continue

@@ -115,6 +115,10 @@ git clone <repo> && cd <repo>
 
 Для cron: `./av.sh -d /home -o /root/av/r.txt; [ $? -eq 0 ] || mail -s "Orphus" you@example.com < /root/av/r.txt`
 
+Пісочниця для архівів: якщо режим, заданий явно (`--sandbox-mode bwrap|unshare|chroot`), не запустився, архів **не** розпаковується без ізоляції, а йде у `<звіт>.unchecked` як `SANDBOX_FAILED` (код 2). `auto` може перейти лише в `simple` (розпаковка від nobody), і звіт це показує.
+
+Завантаження: https тільки через `curl` або `wget` з перевіркою сертифіката. `--yara-url` і `--busybox-url` вимагають `--yara-sha256` / `--busybox-sha256`. Підпис баз ClamAV перевіряється, якщо є `sigtool` (пакет clamav).
+
 `-w` завершується з кодом 2, якщо загинув процес перевірки: для systemd став `Restart=on-failure`.
 
 ## Обмеження, чесно
